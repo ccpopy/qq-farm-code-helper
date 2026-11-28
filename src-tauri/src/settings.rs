@@ -7,6 +7,17 @@ const KEYRING_SERVICE: &str = "qq-farm-code-helper";
 const KEYRING_USER: &str = "qq-farm-bot-server-token";
 pub const DEFAULT_UPDATE_PROXY_URL: &str = "https://ghproxy.net/";
 
+pub fn default_account_name() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macOS QQ"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "Windows QQ"
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -25,7 +36,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             server_url: String::new(),
-            account_name: "Windows QQ".to_owned(),
+            account_name: default_account_name().to_owned(),
             qq_number: String::new(),
             auto_sync: true,
             sync_official_friends: true,
@@ -200,7 +211,7 @@ fn normalize_settings(settings: &mut AppSettings) -> Result<(), String> {
     settings.update_proxy_url = normalize_update_proxy_url(&settings.update_proxy_url)?;
     settings.account_name = settings.account_name.trim().to_owned();
     if settings.account_name.is_empty() {
-        settings.account_name = "Windows QQ".to_owned();
+        settings.account_name = default_account_name().to_owned();
     }
     settings.qq_number = settings.qq_number.trim().to_owned();
     if !settings.qq_number.is_empty()
@@ -220,7 +231,7 @@ fn token_entry() -> Result<Entry, String> {
 }
 
 fn keyring_error(error: KeyringError) -> String {
-    format!("访问 Windows 凭据管理器失败: {error}")
+    format!("访问系统凭据存储失败: {error}")
 }
 
 fn write_settings_atomic(path: &PathBuf, settings: &AppSettings) -> Result<(), String> {

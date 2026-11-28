@@ -1,13 +1,14 @@
 use crate::updater::{PackageKind, PreparedUpdate};
+#[cfg(windows)]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use std::{
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::path::Path;
+#[cfg(windows)]
+use std::process::{Command, Stdio};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+#[cfg(windows)]
 pub fn launch(update: PreparedUpdate) -> Result<(), String> {
     if !update.package_path.is_file() {
         return Err("已下载的更新包不存在".to_owned());
@@ -16,6 +17,7 @@ pub fn launch(update: PreparedUpdate) -> Result<(), String> {
     launch_powershell(&script)
 }
 
+#[cfg(any(test, windows))]
 fn build_update_script(update: &PreparedUpdate) -> String {
     let executable = powershell_literal(&update.current_executable);
     let package = powershell_literal(&update.package_path);
@@ -104,10 +106,12 @@ fn build_update_script(update: &PreparedUpdate) -> String {
     lines.join("\r\n")
 }
 
+#[cfg(any(test, windows))]
 fn powershell_literal(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "''"))
 }
 
+#[cfg(windows)]
 fn encoded_powershell_command(script: &str) -> String {
     let mut bytes = Vec::with_capacity(script.len() * 2);
     for unit in script.encode_utf16() {
@@ -138,11 +142,6 @@ fn launch_powershell(script: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("启动静默更新程序失败: {error}"))
-}
-
-#[cfg(not(windows))]
-fn launch_powershell(_script: &str) -> Result<(), String> {
-    Err("自动安装仅支持 Windows".to_owned())
 }
 
 #[cfg(test)]

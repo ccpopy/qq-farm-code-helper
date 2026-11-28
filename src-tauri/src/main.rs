@@ -1,31 +1,33 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(any(windows, target_os = "macos")))]
+compile_error!("desktop helper only supports Windows and macOS");
+
 mod app_state;
 mod certificates;
 mod commands;
 mod friend_capture;
 mod friend_proxy;
+mod platform;
 mod protocol_capture;
 mod proxy;
 mod qq_identity;
 mod qq_login_history;
+#[cfg(windows)]
 mod qq_window;
 mod server_sync;
 mod settings;
 mod status;
 mod system_proxy;
+#[cfg(any(test, windows))]
 mod update_installer;
 mod updater;
-mod windows;
 
 use app_state::AppCore;
-use std::{
-    io,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{io, path::PathBuf, sync::Arc};
 use tauri::{Manager, RunEvent};
 
+#[cfg(any(test, windows))]
 const RUNTIME_FILE_NAMES: [&str; 4] = [
     "settings.json",
     "system-proxy-backup.json",
@@ -33,19 +35,44 @@ const RUNTIME_FILE_NAMES: [&str; 4] = [
     "traffic-diagnostics.log",
 ];
 
-fn data_dir_from_executable(executable: &Path) -> io::Result<PathBuf> {
+#[cfg(any(test, windows))]
+fn data_dir_from_executable(executable: &std::path::Path) -> io::Result<PathBuf> {
     executable
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .map(Path::to_path_buf)
+        .map(std::path::Path::to_path_buf)
         .ok_or_else(|| io::Error::other("无法确定程序所在目录"))
 }
 
+#[cfg(windows)]
 fn executable_data_dir() -> io::Result<PathBuf> {
     data_dir_from_executable(&std::env::current_exe()?)
 }
 
-fn migrate_legacy_data_dir(legacy_dir: &Path, data_dir: &Path) -> io::Result<()> {
+fn resolve_data_dir(app: &tauri::App) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let data_dir = executable_data_dir()?;
+        std::fs::create_dir_all(&data_dir)?;
+        migrate_legacy_data_dir(&app.path().app_data_dir()?, &data_dir)?;
+        Ok(data_dir)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        std::fs::create_dir_all(&data_dir)?;
+        Ok(data_dir)
+    }
+}
+
+#[cfg(any(test, windows))]
+fn migrate_legacy_data_dir(
+    legacy_dir: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> io::Result<()> {
     if legacy_dir == data_dir || !legacy_dir.exists() {
         return Ok(());
     }
@@ -81,9 +108,7 @@ fn main() {
             }
         }))
         .setup(|app| {
-            let data_dir = executable_data_dir()?;
-            std::fs::create_dir_all(&data_dir)?;
-            migrate_legacy_data_dir(&app.path().app_data_dir()?, &data_dir)?;
+            let data_dir = resolve_data_dir(app)?;
             let core = Arc::new(AppCore::new(data_dir));
             core.recover_stale();
             app.manage(core);
@@ -102,6 +127,7 @@ fn main() {
             commands::open_capture_directory,
             commands::detect_local_qqs,
             commands::sync_account,
+            commands::confirm_account_sync,
             commands::cancel_account_sync,
             commands::check_for_update,
             commands::save_update_proxy,
@@ -131,7 +157,7 @@ mod tests {
 
     #[test]
     fn stores_runtime_files_next_to_the_executable() {
-        let executable = Path::new("portable/QQFarmCodeHelper.exe");
+        let executable = std::path::Path::new("portable/QQFarmCodeHelper.exe");
 
         assert_eq!(
             data_dir_from_executable(executable).unwrap(),

@@ -16,6 +16,7 @@ pub struct BootstrapPayload {
     pub token_configured: bool,
     pub status: StatusPayload,
     pub startup_warning: Option<String>,
+    pub identity_mode: &'static str,
 }
 
 #[tauri::command]
@@ -26,6 +27,7 @@ pub async fn get_bootstrap(core: State<'_, Arc<AppCore>>) -> Result<BootstrapPay
         token_configured: settings.token_configured,
         status,
         startup_warning,
+        identity_mode: qq_identity::identity_mode(),
     })
 }
 
@@ -121,8 +123,24 @@ pub async fn sync_account(
     if qq_number.is_empty() {
         return Err("请选择要同步的 QQ 账号".to_owned());
     }
-    let identity = qq_identity::detect_selected_fast_async(core.login_history(), qq_number).await?;
+    let identity = if qq_identity::is_manual_identity_mode() {
+        qq_identity::manual_identity(qq_number, core.login_history().as_ref())?
+    } else {
+        qq_identity::detect_selected_fast_async(core.login_history(), qq_number).await?
+    };
     core.inner().clone().sync_account(app, identity).await
+}
+
+#[tauri::command]
+pub async fn confirm_account_sync(
+    core: State<'_, Arc<AppCore>>,
+    app: AppHandle,
+    qq_number: String,
+) -> Result<(), String> {
+    core.inner()
+        .clone()
+        .confirm_account_sync(app, qq_number)
+        .await
 }
 
 #[tauri::command]
@@ -154,10 +172,19 @@ pub async fn install_update(
     use_proxy: bool,
     proxy_url: String,
 ) -> Result<(), String> {
-    let prepared = updater::prepare_update(use_proxy, &proxy_url).await?;
-    core.shutdown().await;
-    updater::launch_prepared_update(prepared)?;
-    core.mark_exiting();
-    app.exit(0);
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (core, app, use_proxy, proxy_url);
+        let info = updater::check_for_update().await?;
+        crate::platform::open_url(&info.release_url)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let prepared = updater::prepare_update(use_proxy, &proxy_url).await?;
+        core.shutdown().await;
+        updater::launch_prepared_update(prepared)?;
+        core.mark_exiting();
+        app.exit(0);
+        Ok(())
+    }
 }

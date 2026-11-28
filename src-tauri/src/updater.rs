@@ -1,26 +1,34 @@
+#[cfg(any(test, windows))]
 use crate::settings::normalize_update_proxy_url;
-use reqwest::{
-    Client,
-    header::{ACCEPT, ACCEPT_ENCODING},
-};
+#[cfg(any(test, windows))]
+use reqwest::header::ACCEPT_ENCODING;
+use reqwest::{Client, header::ACCEPT};
 use semver::Version;
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, windows))]
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+#[cfg(any(test, windows))]
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
 };
+#[cfg(any(test, windows))]
 use url::Url;
 
 const GITHUB_RELEASE_API: &str =
     "https://api.github.com/repos/ccpopy/qq-farm-code-helper/releases/latest";
+#[cfg(any(test, windows))]
 const GITHUB_DOWNLOAD_PREFIX: &str = "/ccpopy/qq-farm-code-helper/releases/download/";
 const USER_AGENT: &str = "qq-farm-code-helper-updater";
+#[cfg(any(test, windows))]
 const MAX_ASSET_BYTES: u64 = 200 * 1024 * 1024;
+#[cfg(any(test, windows))]
 const INSTALLED_EXECUTABLE_NAME: &str = "qq-farm-code-helper.exe";
 
+#[cfg(windows)]
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,18 +61,22 @@ struct GithubRelease {
 #[derive(Debug, Clone, Deserialize)]
 struct GithubAsset {
     name: String,
+    #[cfg_attr(not(any(test, windows)), allow(dead_code))]
     browser_download_url: String,
     size: u64,
     #[serde(default)]
+    #[cfg_attr(not(any(test, windows)), allow(dead_code))]
     digest: Option<String>,
 }
 
+#[cfg(any(test, windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PackageKind {
     Installer,
     Portable,
 }
 
+#[cfg(any(test, windows))]
 impl PackageKind {
     fn asset_suffix(self) -> &'static str {
         match self {
@@ -73,6 +85,7 @@ impl PackageKind {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn label(self) -> &'static str {
         match self {
             Self::Installer => "installer",
@@ -81,6 +94,7 @@ impl PackageKind {
     }
 }
 
+#[cfg(windows)]
 struct UpdateSelection {
     info: UpdateInfo,
     asset: GithubAsset,
@@ -88,6 +102,7 @@ struct UpdateSelection {
     current_executable: PathBuf,
 }
 
+#[cfg(any(test, windows))]
 pub struct PreparedUpdate {
     pub(crate) package_path: PathBuf,
     pub(crate) current_executable: PathBuf,
@@ -95,8 +110,10 @@ pub struct PreparedUpdate {
     pub(crate) kind: PackageKind,
 }
 
+#[cfg(windows)]
 struct UpdateGuard;
 
+#[cfg(windows)]
 impl UpdateGuard {
     fn acquire() -> Result<Self, String> {
         UPDATE_IN_PROGRESS
@@ -106,6 +123,7 @@ impl UpdateGuard {
     }
 }
 
+#[cfg(windows)]
 impl Drop for UpdateGuard {
     fn drop(&mut self) {
         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
@@ -114,11 +132,19 @@ impl Drop for UpdateGuard {
 
 pub async fn check_for_update() -> Result<UpdateInfo, String> {
     let release = fetch_latest_release().await?;
-    let current_executable =
-        std::env::current_exe().map_err(|error| format!("无法确定当前程序位置: {error}"))?;
-    Ok(select_release(release, current_executable)?.info)
+    #[cfg(target_os = "macos")]
+    {
+        macos_update_info(release)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let current_executable =
+            std::env::current_exe().map_err(|error| format!("无法确定当前程序位置: {error}"))?;
+        Ok(select_release(release, current_executable)?.info)
+    }
 }
 
+#[cfg(windows)]
 pub async fn prepare_update(use_proxy: bool, proxy_url: &str) -> Result<PreparedUpdate, String> {
     let _guard = UpdateGuard::acquire()?;
     let release = fetch_latest_release().await?;
@@ -148,6 +174,7 @@ pub async fn prepare_update(use_proxy: bool, proxy_url: &str) -> Result<Prepared
     })
 }
 
+#[cfg(windows)]
 pub fn launch_prepared_update(update: PreparedUpdate) -> Result<(), String> {
     crate::update_installer::launch(update)
 }
@@ -185,6 +212,7 @@ fn update_client() -> Result<Client, String> {
         .map_err(|error| format!("创建更新连接失败: {error}"))
 }
 
+#[cfg(windows)]
 fn select_release(
     release: GithubRelease,
     current_executable: PathBuf,
@@ -223,6 +251,34 @@ fn select_release(
     })
 }
 
+#[cfg(target_os = "macos")]
+fn macos_update_info(release: GithubRelease) -> Result<UpdateInfo, String> {
+    let current_version = Version::parse(env!("CARGO_PKG_VERSION"))
+        .map_err(|error| format!("当前版本号无效: {error}"))?;
+    let latest_version = parse_release_version(&release.tag_name)?;
+    let dmg = release.assets.iter().find(|asset| {
+        asset
+            .name
+            .to_ascii_lowercase()
+            .ends_with("-macos-universal.dmg")
+            || asset.name.to_ascii_lowercase().ends_with(".dmg")
+    });
+    Ok(UpdateInfo {
+        current_version: current_version.to_string(),
+        latest_version: latest_version.to_string(),
+        update_available: latest_version > current_version,
+        release_url: release.html_url.clone(),
+        release_notes: release.body,
+        published_at: release.published_at,
+        package_name: dmg
+            .map(|asset| asset.name.clone())
+            .unwrap_or_else(|| "GitHub Release".to_owned()),
+        package_size: dmg.map(|asset| asset.size).unwrap_or(0),
+        install_mode: "browser".to_owned(),
+        install_target: release.html_url,
+    })
+}
+
 fn parse_release_version(tag: &str) -> Result<Version, String> {
     let value = tag.trim();
     let value = value
@@ -232,6 +288,7 @@ fn parse_release_version(tag: &str) -> Result<Version, String> {
     Version::parse(value).map_err(|error| format!("GitHub Release 版本号无效: {error}"))
 }
 
+#[cfg(any(test, windows))]
 fn package_kind_for_executable(executable: &Path) -> PackageKind {
     let is_installed_name = executable
         .file_name()
@@ -244,6 +301,7 @@ fn package_kind_for_executable(executable: &Path) -> PackageKind {
     }
 }
 
+#[cfg(any(test, windows))]
 fn select_asset(assets: &[GithubAsset], kind: PackageKind) -> Result<&GithubAsset, String> {
     assets
         .iter()
@@ -256,6 +314,7 @@ fn select_asset(assets: &[GithubAsset], kind: PackageKind) -> Result<&GithubAsse
         .ok_or_else(|| format!("最新 Release 中没有找到 {} 更新包", kind.asset_suffix()))
 }
 
+#[cfg(any(test, windows))]
 fn validate_asset(asset: &GithubAsset) -> Result<(), String> {
     if asset.size == 0 || asset.size > MAX_ASSET_BYTES {
         return Err("GitHub Release 更新包大小异常".to_owned());
@@ -271,6 +330,7 @@ fn validate_asset(asset: &GithubAsset) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(test, windows))]
 fn validated_github_download_url(value: &str) -> Result<Url, String> {
     let url = Url::parse(value).map_err(|_| "GitHub 更新包地址无效".to_owned())?;
     if url.scheme() != "https"
@@ -282,6 +342,7 @@ fn validated_github_download_url(value: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+#[cfg(any(test, windows))]
 fn asset_download_url(asset_url: &str, use_proxy: bool, proxy_url: &str) -> Result<Url, String> {
     let official = validated_github_download_url(asset_url)?;
     if !use_proxy {
@@ -292,6 +353,7 @@ fn asset_download_url(asset_url: &str, use_proxy: bool, proxy_url: &str) -> Resu
         .map_err(|_| "GitHub 加速下载地址无效".to_owned())
 }
 
+#[cfg(any(test, windows))]
 async fn download_and_verify(
     asset: &GithubAsset,
     use_proxy: bool,
@@ -334,6 +396,7 @@ async fn download_and_verify(
     Ok(path)
 }
 
+#[cfg(any(test, windows))]
 fn expected_sha256(digest: &str) -> Result<&str, String> {
     let value = digest
         .trim()
@@ -345,6 +408,7 @@ fn expected_sha256(digest: &str) -> Result<&str, String> {
     Ok(value)
 }
 
+#[cfg(any(test, windows))]
 fn verify_sha256(bytes: &[u8], digest: &str) -> Result<(), String> {
     let expected = expected_sha256(digest)?;
     let actual = format!("{:x}", Sha256::digest(bytes));
@@ -500,5 +564,22 @@ mod tests {
 
         assert_eq!(fs::metadata(&path).unwrap().len(), asset.size);
         fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_update_uses_the_github_release_page() {
+        let info = macos_update_info(GithubRelease {
+            tag_name: "v9.9.9".to_owned(),
+            html_url: "https://github.com/ccpopy/qq-farm-code-helper/releases/tag/v9.9.9"
+                .to_owned(),
+            body: String::new(),
+            published_at: String::new(),
+            assets: vec![asset("QQFarmCodeHelper-v9.9.9-macos-universal.dmg")],
+        })
+        .unwrap();
+        assert_eq!(info.install_mode, "browser");
+        assert!(info.package_name.ends_with(".dmg"));
+        assert!(info.release_url.contains("releases/tag/v9.9.9"));
     }
 }

@@ -28,4 +28,6 @@ traffic-diagnostics.log
 Thumbs.db
 /src-tauri/icons/*
 !/src-tauri/icons/app-icon.svg
+!/src-tauri/icons/*.png
+!/src-tauri/icons/*.icns
 !/src-tauri/icons/icon.ico

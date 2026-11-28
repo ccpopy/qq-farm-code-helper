@@ -42,6 +42,7 @@ struct RuntimeState {
     last_code_qq: Option<String>,
     identity_warning: Option<String>,
     protocol_session: Option<Arc<ProtocolCaptureSession>>,
+    pending_confirms: HashMap<String, (LocalQqIdentity, proxy::CapturedLogin)>,
     sync_tasks: JoinSet<()>,
     status: StatusPayload,
 }
@@ -65,6 +66,7 @@ impl Default for RuntimeState {
             last_code_qq: None,
             identity_warning: None,
             protocol_session: None,
+            pending_confirms: HashMap::new(),
             sync_tasks: JoinSet::new(),
             status: StatusPayload::idle(),
         }
@@ -310,6 +312,29 @@ impl AppCore {
         result
     }
 
+    pub async fn confirm_account_sync(
+        self: &Arc<Self>,
+        app: AppHandle,
+        qq_number: String,
+    ) -> Result<(), String> {
+        let qq_number = qq_number.trim().to_owned();
+        if qq_number.is_empty() {
+            return Err("请选择要确认的 QQ 账号".to_owned());
+        }
+        let pending = {
+            let mut runtime = self.runtime.lock().await;
+            runtime.pending_confirms.remove(&qq_number)
+        };
+        let Some((identity, captured)) = pending else {
+            return Err(format!("没有 QQ {qq_number} 的待确认结果"));
+        };
+        let settings = self.settings.load()?;
+        let token = self.settings.token()?;
+        self.sync_captured_login(&app, &settings, token, &identity, &captured)
+            .await;
+        Ok(())
+    }
+
     async fn arm_account(
         &self,
         app: &AppHandle,
@@ -369,7 +394,19 @@ impl AppCore {
         settings: AppSettings,
         mut initial_identity: Option<LocalQqIdentity>,
     ) -> Result<(), String> {
-        let preparing_detail = format!("代理端口 {}", settings.proxy_port);
+        let preparing_detail = {
+            #[cfg(target_os = "macos")]
+            {
+                format!(
+                    "代理端口 {}。若正在使用 Surge，请先关掉它的系统代理，再在系统弹窗中授权证书和网络。",
+                    settings.proxy_port
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                format!("代理端口 {}", settings.proxy_port)
+            }
+        };
         let (tls, listener) = self
             .prepare_proxy_listener(&app, settings.proxy_port, &preparing_detail)
             .await?;
@@ -389,6 +426,7 @@ impl AppCore {
         // 从「启动代理」进入普通模式时，若当前恰有 1 个在线 QQ 且满足自动同步条件，直接自动布防。
         if protocol_session.is_none()
             && initial_identity.is_none()
+            && !qq_identity::is_manual_identity_mode()
             && self.validate_sync_settings(&settings).is_ok()
             && let Ok(Ok(identities)) = tokio::time::timeout(
                 Duration::from_millis(800),
@@ -466,8 +504,10 @@ impl AppCore {
             ready_status()
         };
         self.publish(&app, status).await;
-        self.start_identity_monitor(app.clone(), identity_cancellation)
-            .await;
+        if !qq_identity::is_manual_identity_mode() {
+            self.start_identity_monitor(app.clone(), identity_cancellation)
+                .await;
+        }
         self.spawn_capture_handler(app, receiver).await;
         Ok(())
     }
@@ -569,7 +609,7 @@ impl AppCore {
             .capture_directory
             .clone()
             .ok_or_else(|| "当前没有可打开的日志目录".to_owned())?;
-        tokio::task::spawn_blocking(move || crate::windows::open_directory(Path::new(&directory)))
+        tokio::task::spawn_blocking(move || crate::platform::open_directory(Path::new(&directory)))
             .await
             .map_err(|error| format!("打开日志目录失败: {error}"))?
     }
@@ -647,6 +687,32 @@ impl AppCore {
         )
         .await;
 
+        if qq_identity::is_manual_identity_mode() {
+            {
+                let mut runtime = self.runtime.lock().await;
+                runtime
+                    .pending_confirms
+                    .insert(qq.clone(), (arm.identity.clone(), captured.clone()));
+            }
+            let gid_note = if captured_own_gid(&captured).is_some() {
+                "本次已取得自身 GID，同步时会与服务器账号核对。"
+            } else {
+                "本次无法核对 GID，请确认本机 QQ 与填写号码一致。"
+            };
+            self.publish(
+                app,
+                StatusPayload::new(
+                    "awaiting_confirm",
+                    "请确认同步账号",
+                    format!("QQ {qq}\n{gid_note}"),
+                    true,
+                )
+                .with_target_qq(&qq),
+            )
+            .await;
+            return;
+        }
+
         let verification = self.revalidate_identity_for(&arm.identity).await;
         let (settings, token) = match self.settings.load_for_sync() {
             Ok(settings_and_token) => settings_and_token,
@@ -655,6 +721,7 @@ impl AppCore {
                 return;
             }
         };
+
         if settings.auto_sync {
             match verification {
                 Ok(verified_identity) => {
@@ -703,6 +770,9 @@ impl AppCore {
                         nickname: &locked_identity.nickname,
                         avatar_url: &locked_identity.avatar_url,
                         code: &captured.code,
+                        expected_gid: qq_identity::is_manual_identity_mode()
+                            .then(|| captured_own_gid(captured))
+                            .flatten(),
                     },
                 )
                 .await?;
@@ -898,6 +968,7 @@ impl AppCore {
             if let Some(arm) = runtime.current_arm.take() {
                 arm.try_cancel();
             }
+            runtime.pending_confirms.clear();
             runtime.proxy_controller = None;
             runtime.capture_sender = None;
             (

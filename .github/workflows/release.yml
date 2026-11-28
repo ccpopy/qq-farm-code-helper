@@ -1,4 +1,4 @@
-name: Release Windows packages
+name: Release desktop packages
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build portable and setup packages
+    name: Build Windows packages
     runs-on: windows-latest
 
     steps:
@@ -34,7 +34,7 @@ jobs:
         shell: pwsh
         run: cargo tauri build --bundles nsis
 
-      - name: Prepare release assets
+      - name: Prepare Windows assets
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -55,35 +55,111 @@ jobs:
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Copy-Item -LiteralPath $portableSource -Destination "dist\QQFarmCodeHelper-$tag-portable.exe"
           Copy-Item -LiteralPath $setupSource.FullName -Destination "dist\QQFarmCodeHelper-$tag-setup.exe"
+          Get-ChildItem dist\*.exe | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLower()
+            Set-Content -LiteralPath "$($_.FullName).sha256" -Value "$hash  $($_.Name)" -NoNewline
+          }
           Get-FileHash -Algorithm SHA256 -Path 'dist\*.exe' | Format-Table -AutoSize
 
-      - name: Prepare release notes
-        shell: pwsh
+      - name: Upload Windows assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: dist/*
+
+  build-macos:
+    name: Build macOS universal DMG
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri -> target
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build universal DMG
+        run: cargo tauri build --bundles dmg --target universal-apple-darwin
+
+      - name: Prepare macOS assets
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = $env:RELEASE_TAG
-          $escapedTag = [Regex]::Escape($tag)
-          $changelog = Get-Content -LiteralPath CHANGELOG.md -Raw -Encoding UTF8
-          $section = [Regex]::Match(
-            $changelog,
-            "(?ms)^##\s+$escapedTag\s*\r?\n(?<body>.*?)(?=^##\s+|\z)"
-          )
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          target_directory="$(cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          dmg_dir="$target_directory/universal-apple-darwin/release/bundle/dmg"
+          dmg_source="$(ls -1 "$dmg_dir"/*.dmg | head -n 1)"
+          mkdir -p dist
+          dest="dist/QQFarmCodeHelper-${tag}-macos-universal.dmg"
+          cp "$dmg_source" "$dest"
+          shasum -a 256 "$dest" | tee "${dest}.sha256"
 
-          if (-not $section.Success) {
-            throw "CHANGELOG.md does not contain a section for $tag"
-          }
+      - name: Upload macOS assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-packages
+          path: dist/*
 
-          $notes = "## $tag`r`n`r`n$($section.Groups['body'].Value.Trim())`r`n"
-          [IO.File]::WriteAllText(
-            (Join-Path $PWD 'dist\release-notes.md'),
-            $notes,
-            [Text.UTF8Encoding]::new($false)
+  publish:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows assets
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-packages
+          path: dist
+
+      - name: Download macOS assets
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-packages
+          path: dist
+
+      - name: Prepare release notes
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          tag = os.environ["RELEASE_TAG"]
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          match = re.search(
+              rf"(?ms)^##\s+{re.escape(tag)}\s*\n(?P<body>.*?)(?=^##\s+|\Z)",
+              changelog,
           )
+          if not match:
+              raise SystemExit(f"CHANGELOG.md does not contain a section for {tag}")
+          notes = f"## {tag}\n\n{match.group('body').strip()}\n"
+          Path("dist").mkdir(exist_ok=True)
+          Path("dist/release-notes.md").write_text(notes, encoding="utf-8")
+          PY
+          ls -la dist
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           body_path: dist/release-notes.md
-          files: dist/*.exe
+          files: |
+            dist/*.exe
+            dist/*.dmg
+            dist/*.sha256

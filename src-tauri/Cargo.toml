@@ -1,7 +1,7 @@
 [package]
 name = "qq-farm-code-helper"
 version = "0.2.9"
-description = "Windows QQ 农场一次性 Code 本地获取助手"
+description = "Windows / macOS QQ 农场一次性 Code 本地获取助手"
 authors = ["ccpopy"]
 edition = "2024"
 homepage = "https://github.com/ccpopy/qq-farm-code-helper"
@@ -13,7 +13,7 @@ tauri-build = { version = "2.5.6", features = [] }
 [dependencies]
 base64 = "0.22.1"
 getrandom = "0.3"
-keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
+keyring = { version = "3.6.3", default-features = false }
 prost = "0.14"
 rcgen = { version = "0.13.2", default-features = false, features = ["pem", "ring"] }
 reqwest = { version = "0.12.24", features = ["json"] }
@@ -33,6 +33,7 @@ url = "2.5.7"
 webpki-roots = "1"
 
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
 windows = { version = "0.61.3", features = [
   "Win32_Foundation",
   "Win32_System_Com",
@@ -40,6 +41,9 @@ windows = { version = "0.61.3", features = [
   "Win32_UI_Accessibility",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }
 
 [profile.release]
 codegen-units = 1

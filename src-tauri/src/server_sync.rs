@@ -24,6 +24,7 @@ struct AccountPayload<'a> {
 struct ExistingAccount {
     id: String,
     name: String,
+    gid: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +63,7 @@ pub struct SyncAccountInput<'a> {
     pub nickname: &'a str,
     pub avatar_url: &'a str,
     pub code: &'a str,
+    pub expected_gid: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,6 +143,16 @@ impl ServerClient {
         let connection = self.get_connection_info(server_url, token).await?;
         let accounts = self.get_accounts_data(server_url, token).await?;
         let existing = existing_qq_account(&accounts, qq_number, &connection);
+        if let (Some(expected_gid), Some(existing)) = (input.expected_gid, existing.as_ref()) {
+            let expected_gid = expected_gid.trim();
+            if !expected_gid.is_empty() && !existing.gid.is_empty() && existing.gid != expected_gid
+            {
+                return Err(format!(
+                    "服务器账号 {} 的 GID 与本次登录不符，已拒绝写入 Code",
+                    existing.id
+                ));
+            }
+        }
         let endpoint = endpoint(server_url, "/api/accounts")?;
         let fallback_avatar = qq_avatar_url(qq_number);
         let avatar = if input.avatar_url.trim().is_empty() {
@@ -432,6 +444,7 @@ fn existing_qq_account(
             Some(ExistingAccount {
                 id,
                 name: first_value(account, &["name"]),
+                gid: first_value(account, &["gid"]),
             })
         })
         // qq-farm-bot 的数字 ID 按创建顺序递增；已有重复项时优先复用最早账号，
@@ -616,6 +629,7 @@ mod tests {
                     nickname: "本机昵称",
                     avatar_url: "https://example.com/local-avatar.png",
                     code: "testcode0123456789abcdef0123456789",
+                    expected_gid: None,
                 },
             )
             .await
@@ -672,6 +686,7 @@ mod tests {
                     nickname: "本机昵称",
                     avatar_url: "",
                     code: "newcode0123456789abcdef0123456789",
+                    expected_gid: None,
                 },
             )
             .await
@@ -711,6 +726,7 @@ mod tests {
                     nickname: "本机昵称",
                     avatar_url: "",
                     code: "newcode0123456789abcdef0123456789",
+                    expected_gid: None,
                 },
             )
             .await
@@ -743,6 +759,7 @@ mod tests {
                     nickname: "本机昵称",
                     avatar_url: "",
                     code: "newcode0123456789abcdef0123456789",
+                    expected_gid: None,
                 },
             )
             .await
@@ -767,10 +784,47 @@ mod tests {
                     nickname: "未确认账号",
                     avatar_url: "",
                     code: "testcode0123456789abcdef0123456789",
+                    expected_gid: None,
                 },
             )
             .await;
         assert!(result.unwrap_err().contains("服务器不会创建账号"));
+    }
+
+    #[tokio::test]
+    async fn rejects_sync_when_expected_gid_does_not_match_existing_account() {
+        let (server_url, request_receiver) = serve_http_responses(vec![
+            r#"{"ok":true,"data":{"username":"admin","role":"admin"}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"2","name":"主号原配置","username":"admin","platform":"qq","uin":"12345678","gid":1027000001,"running":false}]}}"#,
+        ])
+        .await;
+
+        let error = ServerClient::new()
+            .unwrap()
+            .sync_code(
+                &server_url,
+                "synthetic-token",
+                SyncAccountInput {
+                    account_name: "Windows QQ",
+                    qq_number: "12345678",
+                    nickname: "本机昵称",
+                    avatar_url: "",
+                    code: "newcode0123456789abcdef0123456789",
+                    expected_gid: Some("9999999999"),
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert!(error.contains("GID"));
+        assert!(error.contains("已拒绝写入 Code"));
+        let requests = request_receiver.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.contains("POST /api/accounts HTTP/1.1"))
+        );
     }
 
     #[tokio::test]

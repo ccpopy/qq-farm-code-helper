@@ -1,4 +1,4 @@
-use crate::windows::{run_powershell, utf8_base64};
+use crate::platform::{run_powershell, utf8_base64};
 use serde_json::Value;
 use std::{fs, path::PathBuf, thread, time::Duration};
 
@@ -19,7 +19,7 @@ impl SystemProxyManager {
     pub fn enable(&self, port: u16) -> Result<(), String> {
         self.recover_stale()?;
         let snapshot = capture_proxy_snapshot()?;
-        write_json_atomic(&self.backup_path, &snapshot)?;
+        super::write_json_atomic(&self.backup_path, &snapshot)?;
         if let Err(error) = apply_local_proxy_verified(port) {
             let _ = self.restore();
             return Err(error);
@@ -252,15 +252,6 @@ public static class QqFarmWinInetRefresh {
 [QqFarmWinInetRefresh]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null
 [QqFarmWinInetRefresh]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null
 "#
-}
-
-fn write_json_atomic(path: &PathBuf, value: &Value) -> Result<(), String> {
-    let temporary = path.with_extension("json.tmp");
-    let content =
-        serde_json::to_vec_pretty(value).map_err(|error| format!("序列化代理备份失败: {error}"))?;
-    fs::write(&temporary, content).map_err(|error| format!("写入代理备份失败: {error}"))?;
-    fs::rename(&temporary, path).map_err(|error| format!("保存代理备份失败: {error}"))?;
-    Ok(())
 }
 
 #[cfg(test)]

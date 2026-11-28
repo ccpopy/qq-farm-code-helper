@@ -5,6 +5,13 @@ const elements = {
   accountName: document.querySelector('#accountName'),
   accountsCard: document.querySelector('#accountsCard'),
   accountsCount: document.querySelector('#accountsCount'),
+  accountsLabel: document.querySelector('#accountsLabel'),
+  accountsNote: document.querySelector('#accountsNote'),
+  brandSubtitle: document.querySelector('#brandSubtitle'),
+  confirmSync: document.querySelector('#confirmSync'),
+  confirmSyncButton: document.querySelector('#confirmSyncButton'),
+  confirmSyncDetail: document.querySelector('#confirmSyncDetail'),
+  copyOnlyButton: document.querySelector('#copyOnlyButton'),
   autoSync: document.querySelector('#autoSync'),
   captureDirectory: document.querySelector('#captureDirectory'),
   captureDirectoryPath: document.querySelector('#captureDirectoryPath'),
@@ -14,6 +21,8 @@ const elements = {
   detectQqButton: document.querySelector('#detectQqButton'),
   inlineMessage: document.querySelector('#inlineMessage'),
   installUpdateButton: document.querySelector('#installUpdateButton'),
+  manualAccount: document.querySelector('#manualAccount'),
+  manualQqNumber: document.querySelector('#manualQqNumber'),
   openCaptureDirectoryButton: document.querySelector('#openCaptureDirectoryButton'),
   plotEmpty: document.querySelector('#plotEmpty'),
   plotEmptyDetail: document.querySelector('#plotEmptyDetail'),
@@ -44,6 +53,7 @@ const elements = {
   testButton: document.querySelector('#testButton'),
   toggleToken: document.querySelector('#toggleToken'),
   tokenHint: document.querySelector('#tokenHint'),
+  useManualQqButton: document.querySelector('#useManualQqButton'),
   toastViewport: document.querySelector('#toastViewport'),
   updateNotes: document.querySelector('#updateNotes'),
   updateProxy: document.querySelector('#updateProxy'),
@@ -59,6 +69,8 @@ const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
 const identityPollInterval = 2000
 const protocolUnlockTarget = 5
 
+let identityMode = 'detect'
+let pendingConfirmQq = ''
 let currentPhase = 'idle'
 let currentCaptureDirectory = ''
 let currentSession = {
@@ -305,9 +317,33 @@ function showMessage(message, { type = 'success', title, toast = true, duration,
     showToast(message, { type, title, duration, id })
 }
 
+function isManualIdentity() {
+  return identityMode === 'manual'
+}
+
+function credentialStoreName() {
+  return isManualIdentity() ? '钥匙串' : 'Windows 凭据管理器'
+}
+
+function applyPlatformCopy() {
+  const manual = isManualIdentity()
+  elements.brandSubtitle.textContent = manual
+    ? '从 Mac QQ 获取农场登录 Code'
+    : '从 Windows QQ 获取农场登录 Code'
+  elements.accountsLabel.textContent = manual ? 'MACOS QQ' : 'WINDOWS QQ'
+  elements.detectQqButton.title = manual ? '刷新已用账号' : '重新检测 Windows QQ'
+  elements.detectQqButton.setAttribute('aria-label', elements.detectQqButton.title)
+  elements.plotList.setAttribute('aria-label', manual ? '本机 QQ 账号' : 'Windows QQ 账号')
+  elements.accountName.placeholder = manual ? 'macOS QQ' : 'Windows QQ'
+  elements.manualAccount.classList.toggle('hidden', !manual)
+  elements.accountsNote.textContent = manual
+    ? '请先关掉 Surge 的系统代理（菜单栏 Surge 图标取消 Set as System Proxy）。填写当前 QQ 号后再进农场；捕获后会请你确认账号。'
+    : '启动代理后将持续复用同一网络会话：单账号切号自动准备同步，多账号可随时一键切换，完成后点“停止并恢复网络”结束。'
+}
+
 function fillSettings(data) {
   elements.serverUrl.value = data.settings.server_url || ''
-  elements.accountName.value = data.settings.account_name || 'Windows QQ'
+  elements.accountName.value = data.settings.account_name || (isManualIdentity() ? 'macOS QQ' : 'Windows QQ')
   preferredQqNumber = data.settings.qq_number || ''
   elements.autoSync.checked = data.settings.auto_sync !== false
   elements.syncOfficialFriends.checked = data.settings.sync_official_friends !== false
@@ -318,9 +354,10 @@ function fillSettings(data) {
   elements.updateProxyUrl.value = data.settings.update_proxy_url || 'https://ghproxy.net/'
   syncDeveloperControls()
   syncUpdateProxyHint()
+  const store = credentialStoreName()
   elements.tokenHint.textContent = data.token_configured
-    ? 'Token 已安全保存在 Windows 凭据管理器；留空即保留。'
-    : 'Token 保存在 Windows 凭据管理器，不写入配置文件。'
+    ? `Token 已安全保存在${store}；留空即保留。`
+    : `Token 保存在${store}，不写入配置文件。`
   syncTaskUi()
 }
 
@@ -471,9 +508,16 @@ function renderUpdate(info) {
 
   if (info.updateAvailable) {
     elements.updateStatus.textContent = `发现 ${latestVersion}，更新包 ${formatBytes(info.packageSize)}。`
-    elements.updateTarget.textContent = info.installMode === 'portable'
-      ? `更新时将退出程序并原地替换：${info.installTarget}`
-      : `更新时将退出程序并静默安装到：${info.installTarget}`
+    if (info.installMode === 'browser') {
+      elements.installUpdateButton.textContent = '打开下载页'
+      elements.updateTarget.textContent = `将打开 GitHub Release 页面：${info.installTarget}`
+    }
+    else {
+      elements.installUpdateButton.textContent = '下载并安装'
+      elements.updateTarget.textContent = info.installMode === 'portable'
+        ? `更新时将退出程序并原地替换：${info.installTarget}`
+        : `更新时将退出程序并静默安装到：${info.installTarget}`
+    }
     const summary = releaseNotesSummary(info.releaseNotes)
     elements.updateNotes.textContent = summary
     elements.updateNotes.classList.toggle('hidden', !summary)
@@ -493,7 +537,7 @@ async function checkForUpdate({ silent = false } = {}) {
     const info = await invoke('check_for_update')
     renderUpdate(info)
     if (info.updateAvailable) {
-      showToast(`发现 v${info.latestVersion}，可下载后在当前目录静默更新。`, {
+      showToast(`发现 v${info.latestVersion}，${info.installMode === 'browser' ? '可打开 GitHub 下载页。' : '可下载后在当前目录静默更新。'}`, {
         type: 'info',
         title: '发现新版本',
         duration: 8000,
@@ -526,18 +570,30 @@ async function installUpdate() {
       return
   }
 
-  setBusy(elements.installUpdateButton, true, '下载并校验中…')
+  const openReleasePage = latestUpdate?.installMode === 'browser'
+  setBusy(elements.installUpdateButton, true, openReleasePage ? '打开中…' : '下载并校验中…')
   updateDownloadInProgress = true
   syncUpdateProxyHint()
   elements.checkUpdateButton.disabled = true
-  elements.updateStatus.textContent = elements.updateProxy.checked
-    ? '正在通过 GitHub 加速地址下载并校验更新包…'
-    : '正在直接从 GitHub 下载并校验更新包…'
-  elements.updateTarget.textContent = '校验成功后程序会自动退出、停止同路径进程并完成替换。'
+  elements.updateStatus.textContent = openReleasePage
+    ? '正在打开 GitHub Release 页面…'
+    : (elements.updateProxy.checked
+      ? '正在通过 GitHub 加速地址下载并校验更新包…'
+      : '正在直接从 GitHub 下载并校验更新包…')
+  elements.updateTarget.textContent = openReleasePage
+    ? '请在浏览器中下载 macOS 安装包。'
+    : '校验成功后程序会自动退出、停止同路径进程并完成替换。'
   try {
     const preference = await persistUpdateProxyPreference()
     await invoke('install_update', preference)
-    elements.updateStatus.textContent = '更新包已验证，正在退出并安装…'
+    elements.updateStatus.textContent = openReleasePage
+      ? '已打开 GitHub Release 页面。'
+      : '更新包已验证，正在退出并安装…'
+    if (openReleasePage) {
+      setBusy(elements.installUpdateButton, false)
+      updateDownloadInProgress = false
+      elements.checkUpdateButton.disabled = false
+    }
   }
   catch (error) {
     showMessage(String(error), { type: 'error', title: '自动更新失败', duration: 10000 })
@@ -774,10 +830,12 @@ function renderAccounts() {
   elements.accountsCount.textContent = currentIdentityCandidates.length ? String(currentIdentityCandidates.length) : ''
   elements.plotEmpty.classList.toggle('hidden', rows.length > 0)
   if (!rows.length) {
-    elements.plotEmptyTitle.textContent = hasIdentityResult ? '没有检测到已登录的 Windows QQ' : '正在读取 Windows QQ'
+    elements.plotEmptyTitle.textContent = hasIdentityResult
+      ? (isManualIdentity() ? '还没有用过的 QQ 号' : '没有检测到已登录的 Windows QQ')
+      : (isManualIdentity() ? '填写 QQ 号开始同步' : '正在读取 Windows QQ')
     elements.plotEmptyDetail.textContent = hasIdentityResult
-      ? (currentIdentityError || '登录 QQ 后会自动出现在这里，无需刷新。')
-      : '登录后的 QQ 会自动出现在这里。'
+      ? (currentIdentityError || (isManualIdentity() ? '在上方填写当前登录的 QQ 号。' : '登录 QQ 后会自动出现在这里，无需刷新。'))
+      : (isManualIdentity() ? '历史用过的账号会出现在这里。' : '登录后的 QQ 会自动出现在这里。')
   }
   renderSessionTally()
 }
@@ -793,6 +851,7 @@ function renderSessionTally() {
 
 function showStatusToast(status) {
   const config = {
+    awaiting_confirm: { type: 'warning', duration: 12000 },
     completed: { type: 'success', duration: 6000 },
     stopped: { type: 'info', duration: 4200 },
     protocol_listening: { type: 'success', duration: 8000 },
@@ -867,7 +926,7 @@ function renderStatus(status, { notify = false } = {}) {
   else if (phase === 'waiting_login' && targetQq) {
     accountSyncStates.delete(targetQq)
   }
-  else if ((phase === 'code_captured' || phase === 'syncing') && targetQq) {
+  else if ((phase === 'code_captured' || phase === 'syncing' || phase === 'awaiting_confirm') && targetQq) {
     accountSyncStates.set(targetQq, { phase, detail: status.detail || '' })
     if (status.code_available)
       codeQqNumbers.add(targetQq)
@@ -881,9 +940,15 @@ function renderStatus(status, { notify = false } = {}) {
   }
   else if (phase === 'stopped' || phase === 'idle') {
     accountSyncStates.clear()
+    hideConfirmSync()
     if (!status.code_available)
       codeQqNumbers.clear()
   }
+
+  if (phase === 'awaiting_confirm')
+    showConfirmSync(status)
+  else if (phase !== 'syncing' && phase !== 'code_captured' && phase !== 'awaiting_confirm')
+    hideConfirmSync()
 
   const changed = phase !== previousPhase || currentSession.detail !== previousDetail || currentSession.target !== previousTarget
   if (notify && changed)
@@ -1163,7 +1228,7 @@ async function detectLocalQq({ notify = true } = {}) {
     if (changed)
       renderAccounts()
     if (notify)
-      showToast(next.length ? `检测到 ${next.length} 个已登录的 QQ。` : '没有检测到已登录的 Windows QQ。', { type: next.length ? 'success' : 'warning', title: '账号列表已刷新', id: 'identity-unavailable' })
+      showToast(next.length ? `检测到 ${next.length} 个已登录的 QQ。` : (isManualIdentity() ? '还没有已用过的 QQ 号，请先填写。' : '没有检测到已登录的 Windows QQ。'), { type: next.length ? 'success' : 'warning', title: '账号列表已刷新', id: 'identity-unavailable' })
   }
   catch (error) {
     consecutiveIdentityFailures += 1
@@ -1195,10 +1260,55 @@ function startIdentityMonitor() {
   document.addEventListener('visibilitychange', refresh)
 }
 
+function showConfirmSync(status) {
+  pendingConfirmQq = status.target_qq || ''
+  elements.confirmSyncDetail.textContent = status.detail || `请确认 QQ ${pendingConfirmQq}`
+  elements.confirmSync.classList.remove('hidden')
+}
+
+function hideConfirmSync() {
+  elements.confirmSync.classList.add('hidden')
+}
+
+async function confirmPendingSync() {
+  if (!pendingConfirmQq)
+    return
+  const qqNumber = pendingConfirmQq
+  setBusy(elements.confirmSyncButton, true, '同步中…')
+  try {
+    await invoke('confirm_account_sync', { qqNumber })
+    hideConfirmSync()
+  }
+  catch (error) {
+    showMessage(String(error), { type: 'error', title: '同步被拒绝', duration: 10000 })
+  }
+  finally {
+    setBusy(elements.confirmSyncButton, false)
+  }
+}
+
+function dismissPendingSync() {
+  hideConfirmSync()
+  showToast('Code 仍可复制，未写入服务器。', { type: 'info', title: '已保留 Code' })
+}
+
+async function useManualQq(event) {
+  event.preventDefault()
+  const qqNumber = elements.manualQqNumber.value.trim()
+  if (!qqNumber) {
+    showMessage('请填写 QQ 号', { type: 'warning', title: '未填写账号' })
+    return
+  }
+  preferredQqNumber = qqNumber
+  await syncAccount(qqNumber)
+}
+
 async function bootstrap() {
   scrollArea.reset()
   await listen('capture-status', event => renderStatus(event.payload, { notify: true }))
   const data = await invoke('get_bootstrap')
+  identityMode = data.identity_mode || 'detect'
+  applyPlatformCopy()
   fillSettings(data)
   renderStatus(data.status)
   await detectLocalQq({ notify: false })
@@ -1237,6 +1347,9 @@ elements.syncOfficialFriends.addEventListener('change', () => {
 elements.protocolCapture.addEventListener('change', () => {
   void toggleProtocolMode()
 })
+elements.manualAccount.addEventListener('submit', useManualQq)
+elements.confirmSyncButton.addEventListener('click', () => { void confirmPendingSync() })
+elements.copyOnlyButton.addEventListener('click', dismissPendingSync)
 elements.proxyPort.addEventListener('input', () => {
   if (isProtocolMode())
     syncModePresentation()

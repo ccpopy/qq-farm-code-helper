@@ -27,6 +27,13 @@ impl QqLoginHistory {
         }
     }
 
+    pub fn remembered(&self) -> Vec<ObservedQqAccount> {
+        self.accounts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// 记录本次 login.enc 中观察到的账号，并返回“本次观察 ∪ 历史记录”。
     /// login.enc 在部分 QQ 版本中只保留最近一次登录，因此历史记录用于补齐其余仍在登录的账号；
     /// 历史中的账号仍需通过可见窗口昵称确认后才会被采用。
