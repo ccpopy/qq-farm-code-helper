@@ -328,10 +328,46 @@ impl AppCore {
         let Some((identity, captured)) = pending else {
             return Err(format!("没有 QQ {qq_number} 的待确认结果"));
         };
-        let settings = self.settings.load()?;
-        let token = self.settings.token()?;
+        let (settings, token) = self.settings.load_for_sync()?;
+        if !settings.auto_sync {
+            self.publish(
+                &app,
+                StatusPayload::new("completed", "Code 可复制", "可继续选择其他账号", true)
+                    .with_target_qq(&qq_number),
+            )
+            .await;
+            return Ok(());
+        }
         self.sync_captured_login(&app, &settings, token, &identity, &captured)
             .await;
+        Ok(())
+    }
+
+    pub async fn dismiss_account_sync(
+        &self,
+        app: AppHandle,
+        qq_number: String,
+    ) -> Result<(), String> {
+        let qq_number = qq_number.trim().to_owned();
+        if qq_number.is_empty() {
+            return Ok(());
+        }
+        let code_available = {
+            let mut runtime = self.runtime.lock().await;
+            runtime.pending_confirms.remove(&qq_number);
+            runtime.codes_by_qq.contains_key(&qq_number)
+        };
+        self.publish(
+            &app,
+            StatusPayload::new(
+                "completed",
+                "Code 可复制",
+                "已保留 Code，未写入服务器",
+                code_available,
+            )
+            .with_target_qq(&qq_number),
+        )
+        .await;
         Ok(())
     }
 
@@ -687,6 +723,23 @@ impl AppCore {
         )
         .await;
 
+        let (settings, token) = match self.settings.load_for_sync() {
+            Ok(settings_and_token) => settings_and_token,
+            Err(error) => {
+                self.record_failure_for(app, &qq, error, true).await;
+                return;
+            }
+        };
+        if !settings.auto_sync {
+            self.publish(
+                app,
+                StatusPayload::new("completed", "Code 可复制", "可继续选择其他账号", true)
+                    .with_target_qq(&qq),
+            )
+            .await;
+            return;
+        }
+
         if qq_identity::is_manual_identity_mode() {
             {
                 let mut runtime = self.runtime.lock().await;
@@ -713,32 +766,14 @@ impl AppCore {
             return;
         }
 
-        let verification = self.revalidate_identity_for(&arm.identity).await;
-        let (settings, token) = match self.settings.load_for_sync() {
-            Ok(settings_and_token) => settings_and_token,
-            Err(error) => {
-                self.record_failure_for(app, &qq, error, true).await;
-                return;
+        match self.revalidate_identity_for(&arm.identity).await {
+            Ok(verified_identity) => {
+                self.sync_captured_login(app, &settings, token, &verified_identity, &captured)
+                    .await;
             }
-        };
-
-        if settings.auto_sync {
-            match verification {
-                Ok(verified_identity) => {
-                    self.sync_captured_login(app, &settings, token, &verified_identity, &captured)
-                        .await;
-                }
-                Err(reason) => {
-                    self.publish_identity_blocked(app, &qq, &reason).await;
-                }
+            Err(reason) => {
+                self.publish_identity_blocked(app, &qq, &reason).await;
             }
-        } else {
-            self.publish(
-                app,
-                StatusPayload::new("completed", "Code 可复制", "可继续选择其他账号", true)
-                    .with_target_qq(&qq),
-            )
-            .await;
         }
     }
 

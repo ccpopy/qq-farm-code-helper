@@ -24,29 +24,26 @@ pub fn open_directory(directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 pub fn open_url(url: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", "", url]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
-        }
-        command
-            .spawn()
-            .map_err(|error| format!("打开下载页失败: {error}"))?;
-        Ok(())
+    let validated = validate_release_url(url)?;
+    Command::new("/usr/bin/open")
+        .arg(validated.as_str())
+        .spawn()
+        .map_err(|error| format!("打开下载页失败: {error}"))?;
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn validate_release_url(url: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(url.trim()).map_err(|_| "更新页面地址无效".to_owned())?;
+    let path = parsed.path();
+    let valid_repo =
+        path == "/ccpopy/qq-farm-code-helper" || path.starts_with("/ccpopy/qq-farm-code-helper/");
+    if parsed.scheme() != "https" || parsed.host_str() != Some("github.com") || !valid_repo {
+        return Err("拒绝打开非本项目的发布页面".to_owned());
     }
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("/usr/bin/open")
-            .arg(url)
-            .spawn()
-            .map_err(|error| format!("打开下载页失败: {error}"))?;
-        Ok(())
-    }
+    Ok(parsed)
 }
 
 fn directory_open_command(directory: &Path) -> Result<Command, String> {
@@ -98,5 +95,23 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("qq-farm-missing-directory-{}", std::process::id()));
         assert!(directory_open_command(&directory).is_err());
+    }
+
+    #[test]
+    fn accepts_only_project_github_release_urls() {
+        assert!(
+            validate_release_url(
+                "https://github.com/ccpopy/qq-farm-code-helper/releases/tag/v0.2.9"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_release_url("https://github.com/ccpopy/qq-farm-code-helper-evil/releases")
+                .is_err()
+        );
+        assert!(
+            validate_release_url("http://github.com/ccpopy/qq-farm-code-helper/releases").is_err()
+        );
+        assert!(validate_release_url("file:///Applications/Calculator.app").is_err());
     }
 }

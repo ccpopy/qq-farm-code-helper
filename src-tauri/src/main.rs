@@ -54,7 +54,11 @@ fn resolve_data_dir(app: &tauri::App) -> io::Result<PathBuf> {
     {
         let data_dir = executable_data_dir()?;
         std::fs::create_dir_all(&data_dir)?;
-        migrate_legacy_data_dir(&app.path().app_data_dir()?, &data_dir)?;
+        let legacy_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        migrate_legacy_data_dir(&legacy_dir, &data_dir)?;
         Ok(data_dir)
     }
     #[cfg(target_os = "macos")]
@@ -128,6 +132,7 @@ fn main() {
             commands::detect_local_qqs,
             commands::sync_account,
             commands::confirm_account_sync,
+            commands::dismiss_account_sync,
             commands::cancel_account_sync,
             commands::check_for_update,
             commands::save_update_proxy,

@@ -77,9 +77,9 @@ mod tests {
                 "/bin/bash",
                 "exit status: 1",
                 "You need administrator privileges",
-                "/Users/banana/.bash_profile: line 12: java13: command not found"
+                "/Users/demo/.bash_profile: line 12: java13: command not found"
             ),
-            "/Users/banana/.bash_profile: line 12: java13: command not found\nYou need administrator privileges"
+            "/Users/demo/.bash_profile: line 12: java13: command not found\nYou need administrator privileges"
         );
         assert_eq!(
             combine_command_output("/usr/sbin/networksetup", "exit status: 1", "", ""),

@@ -674,9 +674,12 @@ function liveAccountState(qq) {
   }
   const syncing = accountSyncStates.get(qq)
   if (syncing) {
+    const label = syncing.phase === 'syncing'
+      ? '正在同步'
+      : (syncing.phase === 'awaiting_confirm' ? '待确认同步' : '已获取 Code')
     return {
       state: 'working',
-      label: syncing.phase === 'syncing' ? '正在同步' : '已获取 Code',
+      label,
       detail: detailLines(syncing.detail).join(' · '),
       phase: syncing.phase,
     }
@@ -702,7 +705,7 @@ function plotRows() {
 }
 
 function plotStepIndex(phase) {
-  return { waiting_login: 0, code_captured: 1, syncing: 2 }[phase] ?? -1
+  return { waiting_login: 0, code_captured: 1, awaiting_confirm: 1, syncing: 2 }[phase] ?? -1
 }
 
 function buildPlotRow({ identity, online }) {
@@ -1287,8 +1290,19 @@ async function confirmPendingSync() {
   }
 }
 
-function dismissPendingSync() {
+async function dismissPendingSync() {
+  const qqNumber = pendingConfirmQq
+  pendingConfirmQq = ''
   hideConfirmSync()
+  if (qqNumber) {
+    try {
+      await invoke('dismiss_account_sync', { qqNumber })
+    }
+    catch {
+      accountSyncStates.delete(qqNumber)
+      renderAccounts()
+    }
+  }
   showToast('Code 仍可复制，未写入服务器。', { type: 'info', title: '已保留 Code' })
 }
 
@@ -1301,6 +1315,7 @@ async function useManualQq(event) {
   }
   preferredQqNumber = qqNumber
   await syncAccount(qqNumber)
+  void detectLocalQq({ notify: false })
 }
 
 async function bootstrap() {
@@ -1349,7 +1364,7 @@ elements.protocolCapture.addEventListener('change', () => {
 })
 elements.manualAccount.addEventListener('submit', useManualQq)
 elements.confirmSyncButton.addEventListener('click', () => { void confirmPendingSync() })
-elements.copyOnlyButton.addEventListener('click', dismissPendingSync)
+elements.copyOnlyButton.addEventListener('click', () => { void dismissPendingSync() })
 elements.proxyPort.addEventListener('input', () => {
   if (isProtocolMode())
     syncModePresentation()

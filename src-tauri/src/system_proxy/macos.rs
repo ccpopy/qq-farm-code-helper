@@ -194,7 +194,9 @@ fn auto_discovery_from_result(result: Result<String, String>) -> Result<bool, St
 }
 
 fn is_unsupported_networksetup(error: &str) -> bool {
-    error.to_ascii_lowercase().contains("parameters were not valid")
+    error
+        .to_ascii_lowercase()
+        .contains("parameters were not valid")
 }
 
 fn parse_bypass_domains(output: &str) -> Vec<String> {
@@ -357,6 +359,10 @@ fn needs_admin(error: &str) -> bool {
         || lower.contains("requires admin")
 }
 
+fn is_user_canceled(error: &str) -> bool {
+    error.contains("已取消系统授权") || error.contains("User canceled") || error.contains("(-128)")
+}
+
 fn apply_local_proxy_verified(port: u16) -> Result<(), String> {
     let mut last_error = String::new();
     for attempt in 1..=APPLY_VERIFY_ATTEMPTS {
@@ -376,6 +382,7 @@ fn apply_local_proxy_verified(port: u16) -> Result<(), String> {
                     }
                 }
             }
+            Err(error) if is_user_canceled(&error) => return Err(error),
             Err(error) => last_error = format!("第 {attempt} 次写入系统代理失败: {error}"),
         }
         if attempt < APPLY_VERIFY_ATTEMPTS {
@@ -389,6 +396,9 @@ fn apply_local_proxy_verified(port: u16) -> Result<(), String> {
 
 fn restore_proxy_snapshot_verified(expected: &ProxySnapshot) -> Result<(), String> {
     let expected = snapshot_after_restore(expected);
+    if capture_proxy_snapshot().is_ok_and(|snapshot| proxy_snapshots_match(&expected, &snapshot)) {
+        return Ok(());
+    }
     let mut last_error = String::new();
     for attempt in 1..=APPLY_VERIFY_ATTEMPTS {
         match restore_proxy_snapshot(&expected) {
@@ -406,6 +416,10 @@ fn restore_proxy_snapshot_verified(expected: &ProxySnapshot) -> Result<(), Strin
                         last_error = format!("第 {attempt} 次恢复后无法稳定读回系统代理: {error}");
                     }
                 }
+            }
+            Err(error) if is_user_canceled(&error) => {
+                last_error = error;
+                break;
             }
             Err(error) => last_error = format!("第 {attempt} 次恢复系统代理失败: {error}"),
         }
@@ -568,14 +582,10 @@ mod tests {
 
     #[test]
     fn parses_enabled_network_services_and_skips_disabled_ones() {
-        let output = "An asterisk (*) denotes that a network service is disabled.\nThunderbolt Bridge\nWi-Fi\n* Bluetooth PAN\nc59s1.portablesubmarines.com\n";
+        let output = "An asterisk (*) denotes that a network service is disabled.\nThunderbolt Bridge\nWi-Fi\n* Bluetooth PAN\nCorporate VPN\n";
         assert_eq!(
             parse_network_services(output),
-            vec![
-                "Thunderbolt Bridge",
-                "Wi-Fi",
-                "c59s1.portablesubmarines.com"
-            ]
+            vec!["Thunderbolt Bridge", "Wi-Fi", "Corporate VPN"]
         );
     }
 
@@ -663,7 +673,16 @@ mod tests {
         assert!(needs_admin("** Error: Command requires admin privileges."));
         assert!(needs_admin("You need administrator privileges"));
         assert!(!needs_admin(
-            "/Users/banana/.bash_profile: line 12: java13: command not found"
+            "/Users/demo/.bash_profile: line 12: java13: command not found"
+        ));
+    }
+
+    #[test]
+    fn detects_user_canceled_elevation_error() {
+        assert!(is_user_canceled("已取消系统授权，未能修改网络或证书"));
+        assert!(is_user_canceled("execution error: User canceled. (-128)"));
+        assert!(!is_user_canceled(
+            "** Error: Command requires admin privileges."
         ));
     }
 
@@ -672,12 +691,9 @@ mod tests {
         assert!(is_unsupported_networksetup(
             "** Error: The parameters were not valid."
         ));
-        assert_eq!(
-            auto_discovery_from_result(Err(
-                "** Error: The parameters were not valid.".to_owned()
-            ))
-            .unwrap(),
-            false
+        assert!(
+            !auto_discovery_from_result(Err("** Error: The parameters were not valid.".to_owned()))
+                .unwrap()
         );
         assert!(
             auto_discovery_from_result(Err(

@@ -25,5 +25,5 @@ fi
 
 mkdir -p "$release_root"
 cp "$dmg_source" "$release_root/QQFarmCodeHelper-macos-universal.dmg"
-shasum -a 256 "$release_root/QQFarmCodeHelper-macos-universal.dmg" | tee "$release_root/QQFarmCodeHelper-macos-universal.dmg.sha256"
+(cd "$release_root" && shasum -a 256 "QQFarmCodeHelper-macos-universal.dmg") | tee "$release_root/QQFarmCodeHelper-macos-universal.dmg.sha256"
 echo "Built: $release_root/QQFarmCodeHelper-macos-universal.dmg"

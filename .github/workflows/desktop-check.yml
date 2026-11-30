@@ -44,6 +44,9 @@ jobs:
           workspaces: |
             src-tauri -> target
 
+      - name: Check frontend syntax
+        run: node --check src/app.js
+
       - name: Check formatting
         working-directory: src-tauri
         run: cargo fmt --all -- --check

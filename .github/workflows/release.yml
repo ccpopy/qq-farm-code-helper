@@ -102,9 +102,10 @@ jobs:
           dmg_dir="$target_directory/universal-apple-darwin/release/bundle/dmg"
           dmg_source="$(ls -1 "$dmg_dir"/*.dmg | head -n 1)"
           mkdir -p dist
-          dest="dist/QQFarmCodeHelper-${tag}-macos-universal.dmg"
+          dest_name="QQFarmCodeHelper-${tag}-macos-universal.dmg"
+          dest="dist/${dest_name}"
           cp "$dmg_source" "$dest"
-          shasum -a 256 "$dest" | tee "${dest}.sha256"
+          (cd dist && shasum -a 256 "$dest_name") | tee "${dest}.sha256"
 
       - name: Upload macOS assets
         uses: actions/upload-artifact@v4

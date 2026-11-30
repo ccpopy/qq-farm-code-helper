@@ -144,6 +144,15 @@ pub async fn confirm_account_sync(
 }
 
 #[tauri::command]
+pub async fn dismiss_account_sync(
+    core: State<'_, Arc<AppCore>>,
+    app: AppHandle,
+    qq_number: String,
+) -> Result<(), String> {
+    core.dismiss_account_sync(app, qq_number).await
+}
+
+#[tauri::command]
 pub async fn cancel_account_sync(
     core: State<'_, Arc<AppCore>>,
     app: AppHandle,
