@@ -7,11 +7,11 @@ Android 标签为 `android-vX.Y.Z`，与下述 Windows 桌面版本独立发布�
 
 同一仓库的 `ios/` 目录提供 iOS 版本，标签为 `ios-vX.Y.Z`；构建、GitHub Actions 编译与发布说明见 [iOS 说明](ios/README.md) 和 [iOS 更新日志](ios/CHANGELOG.md)。
 
-一个面向 Windows 桌面客户端的小型 Rust/Tauri 应用。它会在本机临时启用定向代理，仅处理目标农场网关：透明转发同一次 `/prod/ws` 官方登录，在内存中保留 `code` 并读取官方 `SyncAll` 响应中的好友 GID，随后一起同步到远程服务器。
+同一仓库还提供 **Windows / macOS 桌面助手**（`src-tauri` + `src`）。它会在本机临时启用定向代理，仅处理目标农场网关：透明转发同一次 `/prod/ws` 官方登录，在内存中保留 `code` 并读取官方 `SyncAll` 响应中的好友 GID，随后一起同步到远程服务器。Windows 会自动识别当前 QQ 窗口；macOS 第一版由用户手动填写 QQ 号，捕获后确认再同步。
 
 获取后可以：
 
-- 读取 Windows 客户端主界面当前昵称，并以只读方式查询本地登录列表，唯一匹配账号和头像；
+- 在 Windows 上读取客户端主界面当前昵称，并以只读方式查询本地登录列表，唯一匹配账号和头像；在 macOS 上由用户填写当前 QQ 号；
 - 自动调用服务端项目的账号接口；同一服务器用户下，相同账号会复用原账号 ID 并更新 Code，只有首次同步才新增账号；同步成功后还会调用启动接口，使已停止的账号无需再手动启动；
 - “同步官方好友”默认开启：先完成官方登录并读取好友 GID，随后通过服务器现有批量新增接口写入对应远程账号；
 - 或者仅保存在内存中，由用户点击复制。
@@ -19,7 +19,7 @@ Android 标签为 `android-vX.Y.Z`，与下述 Windows 桌面版本独立发布�
 ## 参考项目与关系说明
 
 - 参考并配套使用：[liyangpengs 的农场机器人项目](https://github.com/liyangpengs/%71%71-farm-bot)
-- 本项目围绕该仓库提供的账号管理接口和农场登录场景开发，用于在 Windows 客户端本地获取一次性 Code 并同步到服务器。
+- 本项目围绕该仓库提供的账号管理接口和农场登录场景开发，用于在 Windows / macOS 客户端本地获取一次性 Code 并同步到服务器。
 - 本项目是独立的第三方辅助工具，不属于上游项目的官方组件，不要求修改或覆盖原作者仓库代码。
 - 参考项目的代码、名称及相关权利归原作者所有；使用时请同时遵守对应仓库的许可说明和相关服务条款。
 
@@ -29,8 +29,8 @@ Android 标签为 `android-vX.Y.Z`，与下述 Windows 桌面版本独立发布�
 2. 在管理页面左侧边栏底部复制当前登录 Token，填入工具。
 3. 点击「测试连接」，确认 `/api/user/me` 可以正常返回当前用户。
 4. “同步官方好友”默认开启；如只需要 Code，可在服务器设置中关闭该开关。保存设置。
-5. “本机账号”列表会列出所有已登录的账号。可直接点击某个账号的「同步」，在代理未启动时自动安装临时证书并接管系统代理；也可先点击上方网络接管栏的「启动代理」准备网络，再选择账号同步。然后在该客户端中打开农场。
-6. 取得 Code 与好友 GID 后，工具会同步 Code、启动远程账号并批量写入好友 GID，账号行显示“已同步”或“同步失败”。代理保持运行，可直接点击下一个账号的「同步」，无需重新启动或再次确认证书；已同步或失败的账号都可以「重新同步」。
+5. Windows 上“本机账号”列表会列出所有已登录的账号。macOS 上请填写当前登录的 QQ 号并点击「使用此账号」。可直接点击某个账号的「同步」，在代理未启动时自动安装临时证书并接管系统代理；也可先点击上方网络接管栏的「启动代理」准备网络，再选择账号同步。然后在该客户端中打开农场。macOS 若正在使用 Surge，请先关掉 Surge 的系统代理（菜单栏图标取消「Set as System Proxy」），助手不会改写 Surge；首次启动代理时请在系统弹窗中授权证书和网络。
+6. 取得 Code 与好友 GID 后，Windows 会自动同步；macOS 会先弹出确认框，确认后再写入服务器。开启好友同步时，若服务器该 QQ 已有 GID 且与本次自身 GID 不同，会拒绝写入以免同步到错误账号。同步成功后会启动远程账号并批量写入好友 GID。代理保持运行，可直接点击下一个账号的「同步」，无需重新启动或再次确认证书；已同步或失败的账号都可以「重新同步」。
 7. 全部完成后点击「停止并恢复网络」，恢复系统代理并移除临时根证书。
 
 普通模式下，代理只在有同步目标时拦截新建的农场连接。等待期间可取消或直接切换目标。已取得 Code 的账号继续在后台同步，可以同时选择下一个账号。只打开一个 QQ 登录窗口时，切号后会自动准备同步。
@@ -51,42 +51,43 @@ Code 成功同步并启动远程账号后，Helper 使用同一服务器 Token �
 
 - 应用启动后会检查本项目最新稳定版，也可以在“应用更新”面板中手动检查。
 - 应用更新中可填写 GitHub 加速地址，默认 `https://ghproxy.net/`；修改后自动保存，留空恢复默认值。地址作为前缀拼接在 GitHub 下载链接前，支持路径前缀；关闭“使用 GitHub 加速”后直接下载。
-- 下载完成后必须通过发布接口返回的 SHA-256 校验，校验失败不会执行更新包。
-- 使用安装版时，会将新版静默安装到当前 EXE 所在目录；例如当前位于 `D:\Tools\FarmHelper`，更新仍安装到该目录。
-- 使用便携版时，会在程序退出后原地替换当前 EXE。安装前会停止同路径残留进程，完成后自动重新启动。
+- Windows 下载完成后必须通过发布接口返回的 SHA-256 校验，校验失败不会执行更新包。
+- Windows 安装版会将新版静默安装到当前 EXE 所在目录；例如当前位于 `D:\Tools\FarmHelper`，更新仍安装到该目录。
+- Windows 便携版会在程序退出后原地替换当前 EXE。安装前会停止同路径残留进程，完成后自动重新启动。
+- macOS 发现新版本后只打开 GitHub Release 页面，请自行下载 universal DMG。第一版为 ad-hoc 签名，未公证；首次打开请在“系统设置 > 隐私与安全性”中允许，或按住 Control 再打开。
 
 ## 本地身份识别
 
-- 工具通过 Windows UI Automation 读取新版客户端主窗口左上角当前昵称，再与本地登录索引中的 `uin`、`nickName` 和 `faceUrl` 做唯一匹配，不读取聊天数据库。
+- Windows：通过 UI Automation 读取新版客户端主窗口左上角当前昵称，再与本地登录索引中的 `uin`、`nickName` 和 `faceUrl` 做唯一匹配，不读取聊天数据库。
 - `isUserLogin` 和最近活动分区可能指向后台主会话，不能代表界面当前切换的账号，因此不再用于自动绑定。
-- 界面每 2 秒自动检测一次切号，并要求连续两次结果一致；切换过程中、昵称同名、主窗口不可读或登录列表尚未刷新时会立即清空旧身份。
-- 等待农场登录期间，后端会持续确认所选账号仍处于登录状态；在列表中点击其他账号即可切换目标。
-- 捕获 Code 后还会再次确认；若捕获前后的账号仍不一致，则停止自动同步并保留 Code。
-- 可先点击“启动代理”准备网络，无需提前选择账号；开始获取前需要先登录 Windows QQ，并在“本机账号”列表中选择目标账号。捕获 Code 前后都会核对目标身份，身份无法确认时只在内存中保留 Code，不会请求服务器。
-- 若只需要 Code，可关闭自动同步后在账号行点击“获取 Code”，工具不会自动在服务器创建账号；同样需要先确认本机账号身份。
+- Windows 界面每 2 秒自动检测一次切号，并要求连续两次结果一致；切换过程中、昵称同名、主窗口不可读或登录列表尚未刷新时会立即清空旧身份。
+- Windows 等待农场登录期间，后端会持续确认所选账号仍处于登录状态；在列表中点击其他账号即可切换目标。捕获 Code 后还会再次确认；若捕获前后的账号仍不一致，则停止自动同步并保留 Code。
+- macOS：不读取 QQ 窗口或登录文件。请手动填写当前登录的 5 到 12 位 QQ 号。捕获后弹出确认框，确认才写入服务器；取消则保留 Code 供复制。开启“同步官方好友”且服务器账号已有 GID 时，会与本次自身 GID 比对，不一致则拒绝写入。只获取 Code 时无法核对 GID，弹窗会标明这一点。
+- 可先点击“启动代理”准备网络，无需提前选择账号；开始获取前需要选择（Windows）或填写（macOS）目标账号。
+- 若只需要 Code，可关闭自动同步后在账号行点击“获取 Code”，工具不会自动在服务器创建账号或弹出同步确认，只在内存中保留 Code 供复制。
 - 农场 WebSocket 请求本身不包含 UIN、昵称或头像，身份信息不是从 Code 中解码得到的。
 
 ## Token 说明
 
 - 请使用上游管理网页侧边栏中的当前登录 Token。
 - 工具通过 `x-admin-token` 请求头访问服务器。
-- Token 保存在 Windows 凭据管理器，不会写入 `settings.json`。
+- Token 保存在系统凭据存储（Windows 凭据管理器 / macOS 钥匙串），不会写入 `settings.json`。
 - 上游服务器重启或 Token 失效时，需要从网页重新登录并复制新 Token。
 
 ## 配置与运行文件位置
 
-- `settings.json`、`system-proxy-backup.json`、`temporary-ca.cer` 和 `traffic-diagnostics.log` 均存放在应用 EXE 所在目录，不使用 `%APPDATA%` 默认目录。
-- 首次运行新版时，会自动把旧版本默认应用数据目录中的上述文件迁移到 EXE 所在目录。
-- 便携版可直接放到任意有写入权限的目录；配置和恢复文件会跟随 EXE，移动时可一并迁移。
-- 安装版同样将运行文件放在安装目录。若自行选择安装位置，请确保当前 Windows 用户对该目录具有写入权限。
-- 服务器 Token 仍由 Windows 凭据管理器加密保存，不会以明文文件放在应用目录。
+- Windows：`settings.json`、`system-proxy-backup.json`、`temporary-ca.cer` 和 `traffic-diagnostics.log` 均存放在应用 EXE 所在目录，不使用 `%APPDATA%` 默认目录。首次运行新版时，会自动把旧版本默认应用数据目录中的上述文件迁移到 EXE 所在目录。
+- Windows 便携版可直接放到任意有写入权限的目录；配置和恢复文件会跟随 EXE，移动时可一并迁移。安装版同样将运行文件放在安装目录。
+- macOS：上述运行文件存放在 `~/Library/Application Support/io.github.ccpopy.qqfarmcodehelper`，不写入 `.app` 包内。
+- 服务器 Token 由系统凭据存储加密保存，不会以明文文件放在应用目录。
 
 ## 版本发布
 
 推送 `v*` 格式的 Tag（例如 `v0.1.5`）会触发发布工作流，并在对应版本中自动提供：
 
-- 单文件便携版；
-- Windows NSIS 安装包。
+- Windows 单文件便携版；
+- Windows NSIS 安装包；
+- macOS universal DMG（Intel 与 Apple Silicon）及 SHA-256。
 
 ## 安全边界
 
@@ -100,24 +101,34 @@ Code 成功同步并启动远程账号后，Helper 使用同一服务器 Token �
 
 ## 开发与构建
 
-需要 Windows 10/11、Microsoft Edge WebView2 Runtime 和 Rust stable MSVC toolchain。
+Windows 需要 Windows 10/11、Microsoft Edge WebView2 Runtime 和 Rust stable MSVC toolchain。macOS 需要 macOS 11+、Rust stable 和 Xcode Command Line Tools。
 
 ```powershell
-# 开发运行
+# Windows 开发运行
 .\scripts\dev.ps1
 
-# 构建 release EXE
+# Windows 构建 release EXE
 .\scripts\build.ps1
 ```
 
-产物位于 `release` 目录。Tauri 不内置 WebView2 Runtime，因此程序本体保持较小。
+```bash
+# macOS 开发运行
+./scripts/dev.sh
+
+# macOS 构建 universal DMG（需要 cargo install tauri-cli --version '^2' --locked）
+./scripts/build.sh
+```
+
+Windows 产物位于 `release` 目录。Tauri 不内置 WebView2 Runtime，因此程序本体保持较小。macOS DMG 同样复制到 `release`。
 
 ## 测试
 
-```powershell
+```bash
 cd src-tauri
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+
+改动 `src-tauri/**`、`src/**` 或桌面检查工作流时，GitHub Actions 会在 Windows 与 macOS 上运行上述检查。
 
 代理集成测试会在本机启动随机端口，通过模拟 HTTPS 代理请求验证 Code 提取和 451 阻断，不会连接上游。

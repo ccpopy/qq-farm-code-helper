@@ -1,10 +1,13 @@
 use crate::qq_login_history::{ObservedQqAccount, QqLoginHistory};
 use serde::Serialize;
+#[cfg(any(test, windows))]
 use serde_json::Value;
+#[cfg(windows)]
+use std::path::Path;
+#[cfg(any(test, windows))]
+use std::{collections::BTreeSet, fs, path::PathBuf};
 use std::{
-    collections::{BTreeSet, HashSet},
-    fs,
-    path::{Path, PathBuf},
+    collections::HashSet,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -28,16 +31,101 @@ pub struct LocalQqIdentity {
     pub verification_detail: &'static str,
 }
 
+pub fn identity_mode() -> &'static str {
+    if is_manual_identity_mode() {
+        "manual"
+    } else {
+        "detect"
+    }
+}
+
+pub fn is_manual_identity_mode() -> bool {
+    cfg!(target_os = "macos")
+}
+
 pub fn detect_all(history: &QqLoginHistory) -> Result<Vec<LocalQqIdentity>, String> {
-    let app_data = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .ok_or_else(|| "无法定位 Windows QQ 配置目录".to_owned())?;
-    detect_all_from_qq_root(&app_data.join("QQ"), history)
+    #[cfg(windows)]
+    {
+        let app_data = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .ok_or_else(|| "无法定位 Windows QQ 配置目录".to_owned())?;
+        detect_all_from_qq_root(&app_data.join("QQ"), history)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(identities_from_history(history))
+    }
+}
+
+pub fn manual_identity(
+    qq_number: &str,
+    history: &QqLoginHistory,
+) -> Result<LocalQqIdentity, String> {
+    let qq_number = qq_number.trim();
+    if !is_qq_number(qq_number) {
+        return Err("QQ 号必须是 5 到 12 位数字".to_owned());
+    }
+    let remembered = history.remembered();
+    let nickname = remembered
+        .iter()
+        .find(|account| account.qq_number == qq_number)
+        .map(|account| account.nickname.clone())
+        .filter(|nickname| !nickname.is_empty())
+        .unwrap_or_else(|| qq_number.to_owned());
+    let avatar_url = remembered
+        .iter()
+        .find(|account| account.qq_number == qq_number)
+        .map(|account| account.avatar_url.clone())
+        .filter(|url| is_safe_avatar_url(url))
+        .unwrap_or_else(|| qq_avatar_url(qq_number));
+    history.remember_and_merge(vec![ObservedQqAccount {
+        qq_number: qq_number.to_owned(),
+        nickname: nickname.clone(),
+        avatar_url: avatar_url.clone(),
+    }]);
+    Ok(LocalQqIdentity {
+        qq_number: qq_number.to_owned(),
+        nickname,
+        avatar_url,
+        source: "manual_entry",
+        verification_detail: "用户手动选择",
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn identities_from_history(history: &QqLoginHistory) -> Vec<LocalQqIdentity> {
+    history
+        .remembered()
+        .into_iter()
+        .filter(|account| is_qq_number(&account.qq_number))
+        .map(|account| {
+            let nickname = if account.nickname.is_empty() {
+                account.qq_number.clone()
+            } else {
+                account.nickname
+            };
+            let avatar_url = if is_safe_avatar_url(&account.avatar_url) {
+                account.avatar_url
+            } else {
+                qq_avatar_url(&account.qq_number)
+            };
+            LocalQqIdentity {
+                qq_number: account.qq_number,
+                nickname,
+                avatar_url,
+                source: "manual_entry",
+                verification_detail: "用户手动选择",
+            }
+        })
+        .collect()
 }
 
 pub async fn detect_stable_all_async(
     history: Arc<QqLoginHistory>,
 ) -> Result<Vec<LocalQqIdentity>, String> {
+    if is_manual_identity_mode() {
+        return detect_all_async(history).await;
+    }
     tokio::time::timeout(
         STABLE_DETECTION_TIMEOUT,
         detect_stable_all_async_inner(history),
@@ -125,6 +213,7 @@ fn confirm_stable_identities(
     Ok(stable)
 }
 
+#[cfg(windows)]
 fn detect_all_from_qq_root(
     qq_root: &Path,
     history: &QqLoginHistory,
@@ -138,6 +227,7 @@ fn detect_all_from_qq_root(
     resolve_identities(entries, &visible_nicknames)
 }
 
+#[cfg(any(test, windows))]
 fn parse_login_entries(content: &str) -> Result<Vec<ObservedQqAccount>, String> {
     let data: Value =
         serde_json::from_str(content).map_err(|_| "Windows QQ 登录信息格式无法识别".to_owned())?;
@@ -184,6 +274,7 @@ fn parse_login_entries(content: &str) -> Result<Vec<ObservedQqAccount>, String> 
     Ok(entries)
 }
 
+#[cfg(any(test, windows))]
 fn resolve_identities(
     entries: Vec<ObservedQqAccount>,
     visible_nicknames: &[String],
@@ -217,6 +308,7 @@ fn resolve_identities(
     Ok(identities)
 }
 
+#[cfg(any(test, windows))]
 fn value_text(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(value)) => value.trim().to_owned(),
@@ -466,5 +558,36 @@ mod tests {
                 .all(|identity| !identity.qq_number.is_empty())
         );
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn manual_identity_remembers_a_typed_qq_number() {
+        let (directory, history) = temp_history();
+        let identity = manual_identity("12345678", &history).unwrap();
+        assert_eq!(identity.qq_number, "12345678");
+        assert_eq!(identity.source, "manual_entry");
+        assert_eq!(history.remembered().len(), 1);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn manual_identity_rejects_an_invalid_qq_number() {
+        let (directory, history) = temp_history();
+        assert!(manual_identity("12ab", &history).is_err());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn reports_the_platform_identity_mode() {
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(identity_mode(), "manual");
+            assert!(is_manual_identity_mode());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(identity_mode(), "detect");
+            assert!(!is_manual_identity_mode());
+        }
     }
 }

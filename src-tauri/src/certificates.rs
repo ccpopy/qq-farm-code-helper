@@ -1,4 +1,5 @@
-use crate::windows::{run_powershell, utf8_base64};
+#[cfg(windows)]
+use crate::platform::{run_powershell, utf8_base64};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose,
@@ -47,6 +48,18 @@ impl CertificateManager {
     }
 
     fn install_trusted(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            self.install_trusted_windows()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.install_trusted_macos()
+        }
+    }
+
+    #[cfg(windows)]
+    fn install_trusted_windows(&self) -> Result<(), String> {
         let path = utf8_base64(&self.ca_path.to_string_lossy());
         let script = format!(
             r#"
@@ -68,10 +81,49 @@ try {{
         run_powershell(&script).map(|_| ())
     }
 
+    #[cfg(target_os = "macos")]
+    fn install_trusted_macos(&self) -> Result<(), String> {
+        let keychain = crate::platform::login_keychain_path();
+        let keychain = keychain.to_string_lossy();
+        let cert = self.ca_path.to_string_lossy();
+        let args = [
+            "add-trusted-cert",
+            "-r",
+            "trustRoot",
+            "-k",
+            keychain.as_ref(),
+            cert.as_ref(),
+        ];
+        match crate::platform::run_command("/usr/bin/security", &args) {
+            Ok(_) => Ok(()),
+            Err(error) if error.to_ascii_lowercase().contains("admin") => {
+                let script = format!(
+                    "set -euo pipefail\n/usr/bin/security add-trusted-cert -r trustRoot -k {} {}",
+                    shell_quote(keychain.as_ref()),
+                    shell_quote(cert.as_ref())
+                );
+                crate::platform::run_admin_script(&script).map(|_| ())
+            }
+            Err(error) => Err(format!("安装临时证书失败，请在系统弹窗中授权: {error}")),
+        }
+    }
+
     /// 直接删除当前用户物理证书存储对应的注册表项，避免通过「受保护的根存储」
     /// 删除时出现系统确认框。证书仍先从逻辑 `Root` 存储中按唯一主题筛选，防止
     /// 误删其他根证书；删除后重新打开逻辑存储复核结果。
     fn remove_trusted(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            self.remove_trusted_windows()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.remove_trusted_macos()
+        }
+    }
+
+    #[cfg(windows)]
+    fn remove_trusted_windows(&self) -> Result<(), String> {
         let subject = utf8_base64(&format!("CN={CA_COMMON_NAME}"));
         let script = format!(
             r#"
@@ -110,6 +162,106 @@ if ($remaining.Count -gt 0) {{
 "#
         );
         run_powershell(&script).map(|_| ())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn remove_trusted_macos(&self) -> Result<(), String> {
+        let keychain = crate::platform::login_keychain_path();
+        let hashes = matching_certificate_hashes(&keychain)?;
+        if hashes.is_empty() && !self.ca_path.exists() {
+            return Ok(());
+        }
+        if self.ca_path.exists() {
+            let cert = self.ca_path.to_string_lossy();
+            let _ = crate::platform::run_command(
+                "/usr/bin/security",
+                &["remove-trusted-cert", cert.as_ref()],
+            );
+        }
+        for hash in &hashes {
+            let keychain_text = keychain.to_string_lossy();
+            if crate::platform::run_command(
+                "/usr/bin/security",
+                &["delete-certificate", "-Z", hash, keychain_text.as_ref()],
+            )
+            .is_err()
+            {
+                let script = format!(
+                    "set -euo pipefail\n/usr/bin/security delete-certificate -Z {} {}",
+                    shell_quote(hash),
+                    shell_quote(keychain_text.as_ref())
+                );
+                let _ = crate::platform::run_admin_script(&script);
+            }
+        }
+        let remaining = matching_certificate_hashes(&keychain)?;
+        if remaining.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "临时证书未能从登录钥匙串移除: {}",
+                remaining.join(", ")
+            ))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn matching_certificate_hashes(keychain: &std::path::Path) -> Result<Vec<String>, String> {
+    let output = match crate::platform::run_command(
+        "/usr/bin/security",
+        &[
+            "find-certificate",
+            "-a",
+            "-c",
+            CA_COMMON_NAME,
+            "-Z",
+            &keychain.to_string_lossy(),
+        ],
+    ) {
+        Ok(output) => output,
+        Err(error)
+            if error.contains("could not be found")
+                || error.contains("SecKeychainSearchCopyNext") =>
+        {
+            String::new()
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(parse_certificate_hashes(&output))
+}
+
+#[cfg(target_os = "macos")]
+fn parse_certificate_hashes(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            if key.trim() == "SHA-1 hash" {
+                Some(value.trim().to_ascii_uppercase())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_security_sha1_hashes() {
+        let output = "keychain: login.keychain-db\nSHA-1 hash: AA11BB22\nclass: 0x80001000\nSHA-1 hash: cc33dd44\n";
+        assert_eq!(
+            parse_certificate_hashes(output),
+            vec!["AA11BB22".to_owned(), "CC33DD44".to_owned()]
+        );
     }
 }
 

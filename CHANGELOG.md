@@ -1,5 +1,18 @@
 # 更新日志
 
+## Unreleased
+
+### Windows / macOS 双端桌面助手
+
+- 同一份 Tauri 应用同时支持 Windows 与 macOS：抓包、好友解析和服务器同步共用，系统代理、临时根证书、凭据存储、数据目录和本机 QQ 身份按平台实现。
+- macOS 使用 `networksetup` 备份并临时改写 Web / Secure Web 代理、PAC、自动发现和绕过列表；启动时代理指向本机端口，停止或下次启动时按备份恢复。
+- 临时 CA 安装到登录钥匙串（用户级信任，启动时安装、停止时移除）。修改信任设置时请在系统弹窗中授权。
+- Mac 第一版由用户手动填写 QQ 号，不做窗口检测。启用自动同步时捕获 Code 后弹出确认框，再写入服务器；开启好友同步且服务器账号已有 GID 时，会与本次自身 GID 比对，不一致则拒绝写入；关闭自动同步时仅在本地保留 Code 供复制。
+- Token 在 macOS 保存在钥匙串；数据目录为 `~/Library/Application Support/io.github.ccpopy.qqfarmcodehelper`。Windows 仍使用 EXE 旁目录和凭据管理器，行为不变。
+- 检查更新时，macOS 打开 GitHub Release 页面，不自动替换 `.app`。Windows 仍下载并静默安装 `-setup.exe` / `-portable.exe`。
+- 推送 `v*` 标签后同时发布 Windows 安装包、便携版和 macOS universal DMG。macOS 第一版为 ad-hoc 签名，首次打开需在“系统设置 > 隐私与安全性”中允许，或按住 Control 点击打开。
+- 新增桌面 CI：改动桌面源码时在 `windows-latest` 与 `macos-latest` 上运行前端语法检查、rustfmt、Clippy 和 `cargo test`。
+
 ## v0.2.9
 
 ### 代理运行时切换账号和协议模式
