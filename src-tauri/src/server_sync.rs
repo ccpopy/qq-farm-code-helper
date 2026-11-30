@@ -2,7 +2,7 @@ use crate::settings::normalize_server_url;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use tokio::time::sleep;
 
 #[derive(Debug, Serialize)]
@@ -17,6 +17,21 @@ struct AccountPayload<'a> {
     uin: &'a str,
     qq: &'a str,
     nick: &'a str,
+    avatar: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct WeChatAccountPayload<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    name: &'a str,
+    code: &'a str,
+    platform: &'static str,
+    #[serde(rename = "loginType")]
+    login_type: &'static str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    nick: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
     avatar: &'a str,
 }
 
@@ -50,6 +65,7 @@ pub struct AccountProfile {
     pub account_id: String,
     pub account_name: String,
     pub nickname: String,
+    pub platform: String,
     pub qq_number: String,
     pub gid: String,
     pub open_id: String,
@@ -64,6 +80,18 @@ pub struct SyncAccountInput<'a> {
     pub avatar_url: &'a str,
     pub code: &'a str,
     pub expected_gid: Option<&'a str>,
+}
+
+pub struct WeChatSyncInput<'a> {
+    pub account_id: Option<&'a str>,
+    pub account_name: &'a str,
+    pub code: &'a str,
+    pub captured_gid: Option<&'a str>,
+    pub captured_open_id: Option<&'a str>,
+    pub captured_nickname: Option<&'a str>,
+    pub captured_avatar_url: Option<&'a str>,
+    pub expected_gid: Option<&'a str>,
+    pub expected_open_id: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -206,7 +234,7 @@ impl ServerClient {
         let data = envelope
             .data
             .ok_or_else(|| "服务器没有返回账号信息".to_owned())?;
-        let mut profile = if let Some(existing) = &existing {
+        let profile = if let Some(existing) = &existing {
             account_profile_by_id(&data, &existing.id)
         } else {
             data.get("accounts")
@@ -222,6 +250,150 @@ impl ServerClient {
         .filter(|profile| profile.qq_number == qq_number)
         .ok_or_else(|| format!("服务器没有返回 QQ {qq_number} 的账号信息"))?;
 
+        self.start_and_poll_account(server_url, token, profile)
+            .await
+    }
+
+    pub async fn list_platform_accounts(
+        &self,
+        server_url: &str,
+        token: &str,
+        platform: &str,
+    ) -> Result<Vec<AccountProfile>, String> {
+        let expected_platform = platform.trim().to_ascii_lowercase();
+        let connection = self.get_connection_info(server_url, token).await?;
+        let accounts = self.get_accounts_data(server_url, token).await?;
+        let account_list = accounts
+            .get("accounts")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "服务器返回的账号列表格式无效".to_owned())?;
+        let mut profiles = account_list
+            .iter()
+            .filter(|account| {
+                normalized_account_platform(account) == expected_platform
+                    && is_account_owned_by(account, &connection)
+            })
+            .filter_map(account_profile_from_value)
+            .collect::<Vec<_>>();
+        profiles.sort_by(|left, right| {
+            let left_id = left.account_id.parse::<u64>().unwrap_or(u64::MAX);
+            let right_id = right.account_id.parse::<u64>().unwrap_or(u64::MAX);
+            left_id
+                .cmp(&right_id)
+                .then_with(|| left.account_id.cmp(&right.account_id))
+        });
+        Ok(profiles)
+    }
+
+    pub async fn sync_wechat_code(
+        &self,
+        server_url: &str,
+        token: &str,
+        input: WeChatSyncInput<'_>,
+    ) -> Result<AccountProfile, String> {
+        let code = input.code.trim();
+        if code.is_empty() {
+            return Err("没有可同步的微信登录 Code".to_owned());
+        }
+        let captured_gid = normalized_optional(input.captured_gid);
+        let captured_open_id = normalized_optional(input.captured_open_id);
+        let captured_nickname = normalized_optional(input.captured_nickname);
+        let captured_avatar_url = normalized_optional(input.captured_avatar_url);
+
+        let connection = self.get_connection_info(server_url, token).await?;
+        let accounts = self.get_accounts_data(server_url, token).await?;
+        let account_list = accounts
+            .get("accounts")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "服务器返回的账号列表格式无效".to_owned())?;
+
+        let existing = if let Some(account_id) = normalized_optional(input.account_id) {
+            Some(validate_existing_wechat_account(
+                account_list,
+                account_id,
+                &connection,
+                captured_gid,
+                captured_open_id,
+                input.expected_gid,
+                input.expected_open_id,
+            )?)
+        } else {
+            find_matching_wechat_account(account_list, &connection, captured_gid, captured_open_id)
+        };
+
+        let previous_ids = if existing.is_none() {
+            account_list
+                .iter()
+                .filter_map(|account| {
+                    let id = value_string(account.get("id"));
+                    (!id.is_empty()).then_some(id)
+                })
+                .collect::<HashSet<_>>()
+        } else {
+            HashSet::new()
+        };
+
+        let new_account_name;
+        let account_name = if let Some(account) = &existing {
+            let existing_name = account.name.trim();
+            if !existing_name.is_empty() {
+                existing_name
+            } else {
+                normalized_optional(Some(input.account_name))
+                    .or(captured_nickname)
+                    .unwrap_or("微信农场")
+            }
+        } else {
+            new_account_name = resolve_new_wechat_account_name(
+                account_list,
+                input.account_name,
+                captured_nickname,
+                captured_gid,
+            )?;
+            &new_account_name
+        };
+
+        let endpoint = endpoint(server_url, "/api/accounts")?;
+        let payload = WeChatAccountPayload {
+            id: existing.as_ref().map(|account| account.id.as_str()),
+            name: account_name,
+            code,
+            platform: "wx",
+            login_type: "manual",
+            nick: captured_nickname.unwrap_or(""),
+            avatar: captured_avatar_url.unwrap_or(""),
+        };
+        let response = self
+            .send_with_retry("同步微信 Code 失败", false, |client| {
+                client
+                    .post(endpoint.as_str())
+                    .header("x-admin-token", token)
+                    .json(&payload)
+            })
+            .await?;
+        let envelope = parse_response(response).await?;
+        let data = envelope
+            .data
+            .ok_or_else(|| "服务器没有返回账号信息".to_owned())?;
+
+        let profile = if let Some(existing) = &existing {
+            account_profile_by_id(&data, &existing.id)
+                .ok_or_else(|| format!("服务器没有返回微信账号 {} 的最新信息", existing.id))?
+        } else {
+            find_created_wechat_account(&data, &previous_ids, account_name)
+                .ok_or_else(|| "服务器没有返回新增的微信账号信息".to_owned())?
+        };
+
+        self.start_and_poll_account(server_url, token, profile)
+            .await
+    }
+
+    async fn start_and_poll_account(
+        &self,
+        server_url: &str,
+        token: &str,
+        mut profile: AccountProfile,
+    ) -> Result<AccountProfile, String> {
         self.start_account(server_url, token, &profile.account_id)
             .await?;
 
@@ -421,19 +593,13 @@ fn existing_qq_account(
         .and_then(Value::as_array)?
         .iter()
         .filter_map(|account| {
-            let platform = first_value(account, &["platform"]);
-            if !platform.is_empty() && !platform.eq_ignore_ascii_case("qq") {
+            if normalized_account_platform(account) != "qq" {
                 return None;
             }
             if first_value(account, &["uin", "qq"]) != qq_number {
                 return None;
             }
-
-            let username = first_value(account, &["username"]);
-            let owned_by_current_user = username == connection.username;
-            let legacy_admin_account =
-                username.is_empty() && connection.role.eq_ignore_ascii_case("admin");
-            if !owned_by_current_user && !legacy_admin_account {
+            if !is_account_owned_by(account, connection) {
                 return None;
             }
 
@@ -452,6 +618,196 @@ fn existing_qq_account(
         .min_by_key(|account| account.id.parse::<u64>().unwrap_or(u64::MAX))
 }
 
+fn normalized_account_platform(account: &Value) -> String {
+    let platform = first_value(account, &["platform"]).to_ascii_lowercase();
+    if platform.is_empty() {
+        "qq".to_owned()
+    } else {
+        platform
+    }
+}
+
+fn is_account_owned_by(account: &Value, connection: &ConnectionInfo) -> bool {
+    let username = first_value(account, &["username"]);
+    username == connection.username
+        || (username.is_empty() && connection.role.eq_ignore_ascii_case("admin"))
+}
+
+fn normalized_optional(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn validate_existing_wechat_account(
+    account_list: &[Value],
+    account_id: &str,
+    connection: &ConnectionInfo,
+    captured_gid: Option<&str>,
+    captured_open_id: Option<&str>,
+    expected_gid: Option<&str>,
+    expected_open_id: Option<&str>,
+) -> Result<ExistingAccount, String> {
+    let account = account_list
+        .iter()
+        .find(|candidate| value_string(candidate.get("id")) == account_id)
+        .ok_or_else(|| format!("服务器微信账号 {account_id} 不存在，请刷新列表后重试"))?;
+
+    if normalized_account_platform(account) != "wx" {
+        return Err(format!(
+            "服务器账号 {account_id} 不是微信账号，已拒绝写入 Code"
+        ));
+    }
+    if !is_account_owned_by(account, connection) {
+        return Err(format!(
+            "服务器账号 {account_id} 不属于当前用户，已拒绝写入 Code"
+        ));
+    }
+
+    let server_gid = first_value(account, &["gid"]);
+    let remote_gid = if server_gid.is_empty() {
+        normalized_optional(expected_gid).unwrap_or("")
+    } else {
+        server_gid.as_str()
+    };
+    if let Some(captured_gid) = captured_gid
+        && !remote_gid.is_empty()
+        && remote_gid != captured_gid
+    {
+        return Err(format!(
+            "服务器微信账号 {account_id} 的 GID 与本次登录不符，已拒绝写入 Code"
+        ));
+    }
+
+    let server_open_id = first_value(account, &["openId", "open_id"]);
+    let remote_open_id = if server_open_id.is_empty() {
+        normalized_optional(expected_open_id).unwrap_or("")
+    } else {
+        server_open_id.as_str()
+    };
+    if let Some(captured_open_id) = captured_open_id
+        && !remote_open_id.is_empty()
+        && remote_open_id != captured_open_id
+    {
+        return Err(format!(
+            "服务器微信账号 {account_id} 的 OpenID 与本次登录不符，已拒绝写入 Code"
+        ));
+    }
+
+    Ok(ExistingAccount {
+        id: account_id.to_owned(),
+        name: first_value(account, &["name"]),
+        gid: server_gid,
+    })
+}
+
+fn find_matching_wechat_account(
+    account_list: &[Value],
+    connection: &ConnectionInfo,
+    captured_gid: Option<&str>,
+    captured_open_id: Option<&str>,
+) -> Option<ExistingAccount> {
+    if captured_gid.is_none() && captured_open_id.is_none() {
+        return None;
+    }
+    account_list
+        .iter()
+        .filter_map(|account| {
+            if normalized_account_platform(account) != "wx"
+                || !is_account_owned_by(account, connection)
+            {
+                return None;
+            }
+            let id = value_string(account.get("id"));
+            if id.is_empty() {
+                return None;
+            }
+            let remote_gid = first_value(account, &["gid"]);
+            let remote_open_id = first_value(account, &["openId", "open_id"]);
+            if let Some(gid) = captured_gid
+                && !remote_gid.is_empty()
+                && remote_gid != gid
+            {
+                return None;
+            }
+            if let Some(open_id) = captured_open_id
+                && !remote_open_id.is_empty()
+                && remote_open_id != open_id
+            {
+                return None;
+            }
+            let gid_matches =
+                captured_gid.is_some_and(|gid| !remote_gid.is_empty() && remote_gid == gid);
+            let open_id_matches = captured_open_id
+                .is_some_and(|open_id| !remote_open_id.is_empty() && remote_open_id == open_id);
+            (gid_matches || open_id_matches).then(|| ExistingAccount {
+                id,
+                name: first_value(account, &["name"]),
+                gid: remote_gid,
+            })
+        })
+        .min_by_key(|account| account.id.parse::<u64>().unwrap_or(u64::MAX))
+}
+
+fn resolve_new_wechat_account_name(
+    account_list: &[Value],
+    requested_name: &str,
+    captured_nickname: Option<&str>,
+    captured_gid: Option<&str>,
+) -> Result<String, String> {
+    let has_name = |candidate: &str| {
+        account_list
+            .iter()
+            .any(|account| first_value(account, &["name"]).trim() == candidate)
+    };
+    if let Some(requested) = normalized_optional(Some(requested_name)) {
+        if has_name(requested) {
+            return Err(format!(
+                "服务器已有同名账号「{requested}」，请修改备注后重试"
+            ));
+        }
+        return Ok(requested.to_owned());
+    }
+    let base = captured_nickname.unwrap_or("微信农场");
+    if !has_name(base) {
+        return Ok(base.to_owned());
+    }
+    if let Some(gid) = captured_gid {
+        let disambiguated = format!("{base} ({gid})");
+        if !has_name(&disambiguated) {
+            return Ok(disambiguated);
+        }
+    }
+    Err("服务器已有同名账号，请填写不同的微信备注后重试".to_owned())
+}
+
+fn find_created_wechat_account(
+    data: &Value,
+    previous_ids: &HashSet<String>,
+    account_name: &str,
+) -> Option<AccountProfile> {
+    let accounts = data.get("accounts").and_then(Value::as_array)?;
+    let new_wechat = accounts
+        .iter()
+        .filter(|account| {
+            let id = value_string(account.get("id"));
+            !id.is_empty()
+                && !previous_ids.contains(&id)
+                && normalized_account_platform(account) == "wx"
+        })
+        .collect::<Vec<_>>();
+    let exact_name_matches = new_wechat
+        .iter()
+        .copied()
+        .filter(|account| first_value(account, &["name"]).trim() == account_name.trim())
+        .collect::<Vec<_>>();
+    if exact_name_matches.len() == 1 {
+        return account_profile_from_value(exact_name_matches[0]);
+    }
+    if new_wechat.len() == 1 {
+        return account_profile_from_value(new_wechat[0]);
+    }
+    None
+}
+
 fn account_profile_by_id(data: &Value, account_id: &str) -> Option<AccountProfile> {
     data.get("accounts")
         .and_then(Value::as_array)?
@@ -465,20 +821,27 @@ fn account_profile_from_value(account: &Value) -> Option<AccountProfile> {
     if account_id.is_empty() {
         return None;
     }
-    let qq_number = first_value(account, &["uin", "qq"]);
+    let platform = normalized_account_platform(account);
+    let qq_number = if platform == "qq" {
+        first_value(account, &["uin", "qq"])
+    } else {
+        String::new()
+    };
     let avatar = first_value(account, &["avatar", "avatarUrl", "avatar_url"]);
+    let avatar_url = if avatar.is_empty() && platform == "qq" {
+        qq_avatar_url(&qq_number)
+    } else {
+        avatar
+    };
     Some(AccountProfile {
         account_id,
         account_name: first_value(account, &["name"]),
         nickname: first_value(account, &["nick", "nickname"]),
-        qq_number: qq_number.clone(),
+        platform,
+        qq_number,
         gid: first_value(account, &["gid"]),
         open_id: first_value(account, &["openId", "open_id"]),
-        avatar_url: if avatar.is_empty() {
-            qq_avatar_url(&qq_number)
-        } else {
-            avatar
-        },
+        avatar_url,
         running: account
             .get("running")
             .and_then(Value::as_bool)
@@ -909,6 +1272,230 @@ mod tests {
                 .contains("x-admin-token: synthetic-token")
         );
         assert!(request.contains(r#"{"gids":["10002"]}"#));
+    }
+
+    #[tokio::test]
+    async fn lists_only_owned_wechat_accounts_sorted_by_id() {
+        let (server_url, _request_receiver) = serve_http_responses(vec![
+            r#"{"ok":true,"data":{"username":"farmer","role":"user"}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"15","name":"微信二号","username":"farmer","platform":"wx","nick":"二号昵称","gid":2002,"openId":"wx-open-2","running":false},{"id":"3","name":"QQ主号","username":"farmer","platform":"qq","uin":"100001","running":true},{"id":"9","name":"别人微信","username":"alice","platform":"wx","gid":2003,"running":true},{"id":"7","name":"微信一号","username":"farmer","platform":"WX","nick":"一号昵称","gid":2001,"openId":"wx-open-1","avatar":"https://example.com/wx1.png","running":true}]}}"#,
+        ])
+        .await;
+
+        let accounts = ServerClient::new()
+            .unwrap()
+            .list_platform_accounts(&server_url, "synthetic-token", "wx")
+            .await
+            .unwrap();
+
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].account_id, "7");
+        assert_eq!(accounts[0].platform, "wx");
+        assert_eq!(accounts[0].qq_number, "");
+        assert_eq!(accounts[0].gid, "2001");
+        assert_eq!(accounts[0].open_id, "wx-open-1");
+        assert_eq!(accounts[0].avatar_url, "https://example.com/wx1.png");
+        assert!(accounts[0].running);
+        assert_eq!(accounts[1].account_id, "15");
+    }
+
+    #[tokio::test]
+    async fn sync_wechat_updates_existing_account_without_qq_fields() {
+        let (server_url, request_receiver) = serve_http_responses(vec![
+            r#"{"ok":true,"data":{"username":"admin","role":"admin"}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"12","name":"微信小号原名","username":"admin","platform":"wx","gid":3001,"openId":"wx-open-12","running":false}]}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"12","name":"微信小号原名","username":"admin","platform":"wx","nick":"微信昵称","gid":3001,"openId":"wx-open-12","avatar":"https://example.com/wx12.png","running":false}]}}"#,
+            r#"{"ok":true}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"12","name":"微信小号原名","username":"admin","platform":"wx","nick":"微信昵称","gid":3001,"openId":"wx-open-12","avatar":"https://example.com/wx12.png","running":true}]}}"#,
+        ])
+        .await;
+
+        let profile = ServerClient::new()
+            .unwrap()
+            .sync_wechat_code(
+                &server_url,
+                "synthetic-token",
+                WeChatSyncInput {
+                    account_id: Some("12"),
+                    account_name: "新填写的备注不该覆盖原名",
+                    code: "syntheticwxcode0123456789abcdef",
+                    captured_gid: Some("3001"),
+                    captured_open_id: Some("wx-open-12"),
+                    captured_nickname: Some("微信昵称"),
+                    captured_avatar_url: Some("https://example.com/wx12.png"),
+                    expected_gid: Some("3001"),
+                    expected_open_id: Some("wx-open-12"),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(profile.account_id, "12");
+        assert_eq!(profile.account_name, "微信小号原名");
+        assert_eq!(profile.platform, "wx");
+        assert!(profile.running);
+        let requests = request_receiver.await.unwrap();
+        let post = &requests[2];
+        assert!(post.starts_with("POST /api/accounts HTTP/1.1"));
+        assert!(post.contains("\"id\":\"12\""));
+        assert!(post.contains("\"name\":\"微信小号原名\""));
+        assert!(post.contains("\"platform\":\"wx\""));
+        assert!(post.contains("\"loginType\":\"manual\""));
+        assert!(post.contains("\"nick\":\"微信昵称\""));
+        assert!(!post.contains("\"uin\""));
+        assert!(!post.contains("\"qq\""));
+        assert!(requests[3].starts_with("POST /api/accounts/12/start HTTP/1.1"));
+    }
+
+    #[tokio::test]
+    async fn sync_wechat_rejects_mismatched_gid_or_open_id() {
+        let (server_url, request_receiver) = serve_http_responses(vec![
+            r#"{"ok":true,"data":{"username":"admin","role":"admin"}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"12","name":"微信账号","username":"admin","platform":"wx","gid":3001,"openId":"wx-open-12","running":false}]}}"#,
+        ])
+        .await;
+
+        let gid_error = ServerClient::new()
+            .unwrap()
+            .sync_wechat_code(
+                &server_url,
+                "synthetic-token",
+                WeChatSyncInput {
+                    account_id: Some("12"),
+                    account_name: "",
+                    code: "syntheticwxcode0123456789abcdef",
+                    captured_gid: Some("9999"),
+                    captured_open_id: Some("wx-open-12"),
+                    captured_nickname: None,
+                    captured_avatar_url: None,
+                    expected_gid: None,
+                    expected_open_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(gid_error.contains("GID"));
+        assert!(gid_error.contains("已拒绝写入 Code"));
+        let requests = request_receiver.await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|req| !req.starts_with("POST /api/accounts HTTP/1.1"))
+        );
+
+        let (server_url2, request_receiver2) = serve_http_responses(vec![
+            r#"{"ok":true,"data":{"username":"admin","role":"admin"}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"12","name":"微信账号","username":"admin","platform":"wx","gid":3001,"openId":"wx-open-12","running":false}]}}"#,
+        ])
+        .await;
+
+        let openid_error = ServerClient::new()
+            .unwrap()
+            .sync_wechat_code(
+                &server_url2,
+                "synthetic-token",
+                WeChatSyncInput {
+                    account_id: Some("12"),
+                    account_name: "",
+                    code: "syntheticwxcode0123456789abcdef",
+                    captured_gid: Some("3001"),
+                    captured_open_id: Some("wx-open-other"),
+                    captured_nickname: None,
+                    captured_avatar_url: None,
+                    expected_gid: None,
+                    expected_open_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(openid_error.contains("OpenID"));
+        assert!(openid_error.contains("已拒绝写入 Code"));
+        let requests2 = request_receiver2.await.unwrap();
+        assert!(
+            requests2
+                .iter()
+                .all(|req| !req.starts_with("POST /api/accounts HTTP/1.1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_wechat_reuses_existing_account_matching_captured_gid_or_open_id() {
+        let (server_url, request_receiver) = serve_http_responses(vec![
+            r#"{"ok":true,"data":{"username":"admin","role":"admin"}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"5","name":"别人的微信","username":"alice","platform":"wx","gid":4001,"openId":"wx-open-4001","running":true},{"id":"9","name":"旧微信主号","username":"admin","platform":"wx","gid":4001,"openId":"wx-open-4001","running":true}]}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"5","name":"别人的微信","username":"alice","platform":"wx","gid":4001,"openId":"wx-open-4001","running":true},{"id":"9","name":"旧微信主号","username":"admin","platform":"wx","gid":4001,"openId":"wx-open-4001","running":true}]}}"#,
+            r#"{"ok":true}"#,
+        ])
+        .await;
+
+        let profile = ServerClient::new()
+            .unwrap()
+            .sync_wechat_code(
+                &server_url,
+                "synthetic-token",
+                WeChatSyncInput {
+                    account_id: None,
+                    account_name: "新填备注",
+                    code: "syntheticwxcode0123456789abcdef",
+                    captured_gid: Some("4001"),
+                    captured_open_id: Some("wx-open-4001"),
+                    captured_nickname: Some("新昵称"),
+                    captured_avatar_url: None,
+                    expected_gid: None,
+                    expected_open_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(profile.account_id, "9");
+        assert_eq!(profile.account_name, "旧微信主号");
+        let requests = request_receiver.await.unwrap();
+        assert!(requests[2].contains("\"id\":\"9\""));
+        assert!(requests[3].starts_with("POST /api/accounts/9/start HTTP/1.1"));
+    }
+
+    #[tokio::test]
+    async fn sync_wechat_creates_new_account_and_starts_it() {
+        let (server_url, request_receiver) = serve_http_responses(vec![
+            r#"{"ok":true,"data":{"username":"admin","role":"admin"}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"3","name":"绿意农夫","username":"admin","platform":"qq","uin":"100001","running":true}]}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"3","name":"绿意农夫","username":"admin","platform":"qq","uin":"100001","running":true},{"id":"10","name":"绿意农夫 (5001)","username":"admin","platform":"wx","nick":"绿意农夫","gid":5001,"openId":"wx-open-5001","avatar":"https://example.com/wx5001.png","running":true}]}}"#,
+            r#"{"ok":true}"#,
+        ])
+        .await;
+
+        let profile = ServerClient::new()
+            .unwrap()
+            .sync_wechat_code(
+                &server_url,
+                "synthetic-token",
+                WeChatSyncInput {
+                    account_id: None,
+                    account_name: "",
+                    code: "syntheticwxcode0123456789abcdef",
+                    captured_gid: Some("5001"),
+                    captured_open_id: Some("wx-open-5001"),
+                    captured_nickname: Some("绿意农夫"),
+                    captured_avatar_url: Some("https://example.com/wx5001.png"),
+                    expected_gid: None,
+                    expected_open_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(profile.account_id, "10");
+        assert_eq!(profile.account_name, "绿意农夫 (5001)");
+        assert_eq!(profile.platform, "wx");
+        let requests = request_receiver.await.unwrap();
+        let post = &requests[2];
+        assert!(!post.contains("\"id\":"));
+        assert!(post.contains("\"name\":\"绿意农夫 (5001)\""));
+        assert!(post.contains("\"platform\":\"wx\""));
+        assert!(!post.contains("\"uin\""));
+        assert!(!post.contains("\"qq\""));
+        assert!(requests[3].starts_with("POST /api/accounts/10/start HTTP/1.1"));
     }
 
     struct MockServerState {

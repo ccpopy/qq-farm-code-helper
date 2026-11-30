@@ -36,18 +36,84 @@ const ARM_ACTIVE: u8 = 0;
 const ARM_CLAIMED: u8 = 1;
 const ARM_CANCELLED: u8 = 2;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CapturePlatform {
+    Qq,
+    Wx,
+}
+
+impl CapturePlatform {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Qq => "qq",
+            Self::Wx => "wx",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Qq => "QQ",
+            Self::Wx => "微信",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WeChatSyncTarget {
+    pub target_key: String,
+    pub account_id: Option<String>,
+    pub account_name: String,
+    pub expected_gid: Option<String>,
+    pub expected_open_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum CaptureTarget {
+    Qq(LocalQqIdentity),
+    WeChat(WeChatSyncTarget),
+}
+
+impl CaptureTarget {
+    pub fn platform(&self) -> CapturePlatform {
+        match self {
+            Self::Qq(_) => CapturePlatform::Qq,
+            Self::WeChat(_) => CapturePlatform::Wx,
+        }
+    }
+
+    pub fn target_key(&self) -> &str {
+        match self {
+            Self::Qq(identity) => &identity.qq_number,
+            Self::WeChat(target) => &target.target_key,
+        }
+    }
+
+    pub fn qq_identity(&self) -> Option<&LocalQqIdentity> {
+        match self {
+            Self::Qq(identity) => Some(identity),
+            Self::WeChat(_) => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CaptureArm {
-    pub identity: LocalQqIdentity,
+    pub target: CaptureTarget,
     state: AtomicU8,
 }
 
 impl CaptureArm {
-    pub fn new(identity: LocalQqIdentity) -> Arc<Self> {
+    pub fn new(target: CaptureTarget) -> Arc<Self> {
         Arc::new(Self {
-            identity,
+            target,
             state: AtomicU8::new(ARM_ACTIVE),
         })
+    }
+
+    #[cfg(test)]
+    pub fn for_qq(identity: LocalQqIdentity) -> Arc<Self> {
+        Self::new(CaptureTarget::Qq(identity))
     }
 
     pub fn try_claim(&self) -> bool {
@@ -308,9 +374,12 @@ async fn intercept_target(
         } => {
             let request = ParsedRequest::parse(&headers)?;
             log_target_request_diagnostics(&headers, &request, diagnostics_path.as_deref());
-            let code = extract_farm_code(&request.target, &request.host)?;
-            // 同一次布防只认领第一条未用过的新 Code；若已取消/重复，则透明转发避免打断正常连接。
-            let Some(arm) = arm.filter(|candidate| controller.claim_code(candidate, &code)) else {
+            let login_request = extract_farm_login(&request.target, &request.host)?;
+            // 同一次布防只认领目标平台的第一条未用过的新 Code；若平台不匹配、已取消或重复，则透明转发避免打断正常连接。
+            let Some(arm) = arm.filter(|candidate| {
+                login_request.platform == Some(candidate.target.platform())
+                    && controller.claim_code(candidate, &login_request.code)
+            }) else {
                 #[cfg(test)]
                 if let Some((addr, test_tls)) = &controller.upstream_override {
                     let (mut tls_client, mut upstream) =
@@ -325,6 +394,7 @@ async fn intercept_target(
                     .map_err(|error| format!("透明转发 QQ WebSocket 流量失败: {error}"))?;
                 return Ok(());
             };
+            let code = login_request.code;
             let _ = captured.try_send(CaptureEvent::Intercepted { arm: arm.clone() });
             if !capture_friend_gids {
                 let _ = captured.try_send(CaptureEvent::Captured {
@@ -340,7 +410,14 @@ async fn intercept_target(
             }
 
             let (own_identity, friend_gids, friend_capture_warning) =
-                match friend_proxy::relay_target_websocket(tls, headers, upstream_tls).await {
+                match friend_proxy::relay_target_websocket(
+                    tls,
+                    headers,
+                    upstream_tls,
+                    arm.target.platform(),
+                )
+                .await
+                {
                     Ok(outcome) => (outcome.own_identity, outcome.gids, outcome.warning),
                     Err(error) => (None, Vec::new(), Some(error)),
                 };
@@ -625,7 +702,13 @@ fn parse_authority(authority: &str) -> Result<(String, u16), String> {
     Ok((host.trim_matches(['[', ']']).to_owned(), port))
 }
 
-fn extract_farm_code(target: &str, host_header: &str) -> Result<String, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FarmLoginRequest {
+    code: String,
+    platform: Option<CapturePlatform>,
+}
+
+fn extract_farm_login(target: &str, host_header: &str) -> Result<FarmLoginRequest, String> {
     let host = host_header.split(':').next().unwrap_or_default();
     if !host.eq_ignore_ascii_case(TARGET_HOST) {
         return Err("请求主机不是 QQ 农场网关".to_owned());
@@ -635,23 +718,70 @@ fn extract_farm_code(target: &str, host_header: &str) -> Result<String, String> 
     if url.path() != TARGET_PATH {
         return Err("请求不是 QQ 农场登录路径".to_owned());
     }
-    let code = url
-        .query_pairs()
-        .find(|(name, _)| name.eq_ignore_ascii_case("code"))
-        .map(|(_, value)| value.into_owned())
-        .ok_or_else(|| "登录请求中没有 Code".to_owned())?;
-    validate_code(&code)?;
-    Ok(code)
+    let mut code = None;
+    let mut platform = Some(CapturePlatform::Qq);
+    if let Some(raw_query) = url.query() {
+        for pair in raw_query.split('&').filter(|part| !part.is_empty()) {
+            let (raw_name, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+            let name = percent_decode_utf8(raw_name)?;
+            if name.eq_ignore_ascii_case("code") {
+                let decoded = percent_decode_utf8(raw_value)?;
+                validate_code(&decoded)?;
+                code = Some(decoded);
+            } else if name.eq_ignore_ascii_case("platform") {
+                let value = percent_decode_utf8(raw_value)?;
+                let trimmed = value.trim();
+                platform = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("qq") {
+                    Some(CapturePlatform::Qq)
+                } else if trimmed.eq_ignore_ascii_case("wx") {
+                    Some(CapturePlatform::Wx)
+                } else {
+                    None
+                };
+            }
+        }
+    }
+    let code = code.ok_or_else(|| "登录请求中没有 Code".to_owned())?;
+    Ok(FarmLoginRequest { code, platform })
+}
+
+fn percent_decode_utf8(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let Some(high) = bytes.get(index + 1).copied().and_then(hex_nibble) else {
+                return Err("请求参数编码无效".to_owned());
+            };
+            let Some(low) = bytes.get(index + 2).copied().and_then(hex_nibble) else {
+                return Err("请求参数编码无效".to_owned());
+            };
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            // Preserve literal '+' as '+' rather than form-urlencoded space.
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| "请求参数不是有效 UTF-8".to_owned())
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn validate_code(code: &str) -> Result<(), String> {
     if !(16..=512).contains(&code.len()) {
         return Err("Code 长度无效".to_owned());
     }
-    if !code
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
+    if !code.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err("Code 包含异常字符".to_owned());
     }
     Ok(())
@@ -750,17 +880,37 @@ mod tests {
 
     #[test]
     fn extracts_expected_code() {
-        let code = extract_farm_code(
+        let login = extract_farm_login(
             &format!("/prod/ws?platform=qq&code={TEST_CODE}"),
             TARGET_HOST,
         )
         .unwrap();
-        assert_eq!(code, TEST_CODE);
+        assert_eq!(login.code, TEST_CODE);
+        assert_eq!(login.platform, Some(CapturePlatform::Qq));
+    }
+
+    #[test]
+    fn extracts_wechat_platform_and_plus_containing_codes() {
+        let literal_plus = extract_farm_login(
+            "/prod/ws?os=Windows&ver=1.17.1&code=abc+def/ghi=123456&platform=wx",
+            TARGET_HOST,
+        )
+        .unwrap();
+        assert_eq!(literal_plus.code, "abc+def/ghi=123456");
+        assert_eq!(literal_plus.platform, Some(CapturePlatform::Wx));
+
+        let encoded_plus = extract_farm_login(
+            "/prod/ws?platform=WX&code=abc%2Bdef%2Fghi%3D123456",
+            TARGET_HOST,
+        )
+        .unwrap();
+        assert_eq!(encoded_plus.code, "abc+def/ghi=123456");
+        assert_eq!(encoded_plus.platform, Some(CapturePlatform::Wx));
     }
 
     #[test]
     fn rejects_other_hosts() {
-        let result = extract_farm_code("/prod/ws?code=852294d2c176d091", "example.com");
+        let result = extract_farm_login("/prod/ws?code=852294d2c176d091", "example.com");
         assert!(result.is_err());
     }
 
@@ -784,7 +934,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let cancellation = CancellationToken::new();
         let (sender, mut receiver) = mpsc::channel(4);
-        let arm = CaptureArm::new(test_identity("12345678", "测试账号"));
+        let arm = CaptureArm::for_qq(test_identity("12345678", "测试账号"));
         let controller = ProxyController::new(ActiveProxyMode::CaptureCode {
             captured: sender,
             arm: Some(arm.clone()),
@@ -823,7 +973,7 @@ mod tests {
         else {
             panic!("expected captured login");
         };
-        assert_eq!(got_arm.identity.qq_number, "12345678");
+        assert_eq!(got_arm.target.qq_identity().unwrap().qq_number, "12345678");
         assert_eq!(login.code, TEST_CODE);
         assert!(arm.is_claimed());
         assert!(!arm.is_active());
@@ -884,7 +1034,7 @@ mod tests {
         let proxy_port = listener.local_addr().unwrap().port();
         let cancellation = CancellationToken::new();
         let (sender, mut receiver) = mpsc::channel(8);
-        let arm_a = CaptureArm::new(test_identity("100001", "账号A"));
+        let arm_a = CaptureArm::for_qq(test_identity("100001", "账号A"));
         let controller = ProxyController::new_with_test_upstream(
             ActiveProxyMode::CaptureCode {
                 captured: sender.clone(),
@@ -928,11 +1078,11 @@ mod tests {
         else {
             panic!("expected captured login for A");
         };
-        assert_eq!(got_a.identity.qq_number, "100001");
+        assert_eq!(got_a.target.qq_identity().unwrap().qq_number, "100001");
         assert_eq!(login_a.code, code_a);
 
         // 阶段 B: 切换到账号 B 后重放同一 CODE_A，应透明转发而不消耗 arm_b
-        let arm_b = CaptureArm::new(test_identity("100002", "账号B"));
+        let arm_b = CaptureArm::for_qq(test_identity("100002", "账号B"));
         controller.set_arm(Some(arm_b.clone())).unwrap();
         let mut dup_tls = connect_via_proxy(proxy_port, proxy_client_tls.clone()).await;
         let dup_req = format!(
@@ -1045,7 +1195,7 @@ mod tests {
         else {
             panic!("expected captured login for B");
         };
-        assert_eq!(got_b.identity.qq_number, "100002");
+        assert_eq!(got_b.target.qq_identity().unwrap().qq_number, "100002");
         assert_eq!(login_b.code, code_b);
         assert!(arm_b.is_claimed());
 
@@ -1056,5 +1206,136 @@ mod tests {
         drop(controller);
         drop(session);
         let _ = std::fs::remove_dir_all(capture_root);
+    }
+
+    #[tokio::test]
+    async fn isolates_qq_and_wechat_arms_across_platforms() {
+        let proxy_material = generate_tls_material().unwrap();
+        let upstream_material = generate_tls_material().unwrap();
+        let proxy_client_tls = test_client_config(&proxy_material.ca_der);
+        let upstream_client_tls = test_client_config(&upstream_material.ca_der);
+
+        let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_acceptor = TlsAcceptor::from(upstream_material.server_config);
+        let upstream_cancel = CancellationToken::new();
+        let upstream_task_cancel = upstream_cancel.clone();
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = upstream_task_cancel.cancelled() => break,
+                    accepted = upstream_listener.accept() => {
+                        let Ok((socket, _)) = accepted else {
+                            break;
+                        };
+                        let acceptor = upstream_acceptor.clone();
+                        tokio::spawn(async move {
+                            let mut tls = acceptor.accept(socket).await.unwrap();
+                            let _ = read_headers(&mut tls).await.unwrap();
+                            tls.write_all(
+                                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: test\r\n\r\n",
+                            )
+                            .await
+                            .unwrap();
+                            let _ = tls.flush().await;
+                            let mut drain = [0_u8; 32];
+                            let _ = timeout(Duration::from_millis(500), tls.read(&mut drain)).await;
+                            let _ = tls.shutdown().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let listener = bind(0).await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let cancellation = CancellationToken::new();
+        let (sender, mut receiver) = mpsc::channel(8);
+        let qq_arm = CaptureArm::for_qq(test_identity("100001", "QQ号"));
+        let controller = ProxyController::new_with_test_upstream(
+            ActiveProxyMode::CaptureCode {
+                captured: sender,
+                arm: Some(qq_arm.clone()),
+                capture_friend_gids: false,
+                diagnostics_path: None,
+            },
+            upstream_addr,
+            upstream_client_tls,
+        );
+        let proxy_task = tokio::spawn(run(
+            listener,
+            proxy_material.server_config,
+            cancellation.clone(),
+            controller.clone(),
+        ));
+
+        // 1. QQ 布防状态下收到微信连接：应透明转发，不消费 qq_arm。
+        let wx_ignored_code = "syntheticwxignore0123456789abcdef";
+        let mut wx_tls = connect_via_proxy(proxy_port, proxy_client_tls.clone()).await;
+        let wx_req = format!(
+            "GET /prod/ws?platform=wx&code={wx_ignored_code} HTTP/1.1\r\nHost: {TARGET_HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        wx_tls.write_all(wx_req.as_bytes()).await.unwrap();
+        let wx_resp = read_headers(&mut wx_tls).await.unwrap();
+        assert!(std::str::from_utf8(&wx_resp).unwrap().contains("101"));
+        let _ = wx_tls.shutdown().await;
+        assert!(qq_arm.is_active());
+        assert!(receiver.try_recv().is_err());
+
+        // 2. 切换为微信布防：收到 QQ 连接时应透明转发，不消费 wx_arm。
+        let wx_arm = CaptureArm::new(CaptureTarget::WeChat(WeChatSyncTarget {
+            target_key: "wx:12".to_owned(),
+            account_id: Some("12".to_owned()),
+            account_name: "微信小号".to_owned(),
+            expected_gid: None,
+            expected_open_id: None,
+        }));
+        controller.set_arm(Some(wx_arm.clone())).unwrap();
+        let qq_ignored_code = "syntheticqqignore0123456789abcdef";
+        let mut qq_tls = connect_via_proxy(proxy_port, proxy_client_tls.clone()).await;
+        let qq_req = format!(
+            "GET /prod/ws?platform=qq&code={qq_ignored_code} HTTP/1.1\r\nHost: {TARGET_HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        qq_tls.write_all(qq_req.as_bytes()).await.unwrap();
+        let qq_resp = read_headers(&mut qq_tls).await.unwrap();
+        assert!(std::str::from_utf8(&qq_resp).unwrap().contains("101"));
+        let _ = qq_tls.shutdown().await;
+        assert!(wx_arm.is_active());
+        assert!(receiver.try_recv().is_err());
+
+        // 3. 微信布防下收到真正的微信登录请求：应命中拦截并消费 wx_arm。
+        let wx_code = "syntheticwxclaim0123456789abcdef01";
+        let mut wx_hit = connect_via_proxy(proxy_port, proxy_client_tls).await;
+        let wx_hit_req = format!(
+            "GET /prod/ws?platform=wx&code={wx_code} HTTP/1.1\r\nHost: {TARGET_HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        wx_hit.write_all(wx_hit_req.as_bytes()).await.unwrap();
+        let wx_hit_resp = read_headers(&mut wx_hit).await.unwrap();
+        assert!(
+            std::str::from_utf8(&wx_hit_resp)
+                .unwrap()
+                .starts_with("HTTP/1.1 451")
+        );
+        let _ = wx_hit.shutdown().await;
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            CaptureEvent::Intercepted { .. }
+        ));
+        let CaptureEvent::Captured {
+            arm: got_wx,
+            login: login_wx,
+        } = receiver.recv().await.unwrap()
+        else {
+            panic!("expected captured login for WeChat");
+        };
+        assert_eq!(got_wx.target.target_key(), "wx:12");
+        assert_eq!(got_wx.target.platform(), CapturePlatform::Wx);
+        assert_eq!(login_wx.code, wx_code);
+        assert!(wx_arm.is_claimed());
+
+        cancellation.cancel();
+        proxy_task.await.unwrap();
+        upstream_cancel.cancel();
+        upstream_task.await.unwrap();
     }
 }

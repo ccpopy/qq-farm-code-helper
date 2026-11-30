@@ -5,12 +5,20 @@ use std::{path::Path, process::Command};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::run_powershell;
+pub use windows::{detect_local_wechat, run_powershell};
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{login_keychain_path, run_admin_script, run_command};
+pub use macos::{detect_local_wechat, login_keychain_path, run_admin_script, run_command};
+
+#[derive(Debug, Clone, Default, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalWeChatStatus {
+    pub running: bool,
+    pub mini_program_running: bool,
+    pub process_name: String,
+}
 
 #[cfg(windows)]
 pub fn utf8_base64(value: &str) -> String {

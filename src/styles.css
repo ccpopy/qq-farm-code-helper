@@ -274,13 +274,24 @@ button:focus-visible, .switch-field input:focus-visible + i, .protocol-toggle in
 .section-heading h2 { margin: 0; color: var(--text); font-size: 18px; }
 
 .accounts-card { margin-top: 14px; padding: 16px 19px 14px; }
-.accounts-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.accounts-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
 .accounts-heading h2 { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--text); font-size: 18px; }
+.accounts-heading-tools { display: flex; align-items: center; gap: 8px; }
+.platform-tabs { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border: 1px solid #d9d6c8; border-radius: 10px; background: #f3efe3; }
+.platform-tab { position: relative; min-width: 52px; height: 26px; padding: 0 11px; color: #75796e; border: 0; border-radius: 7px; background: transparent; font-size: 11px; font-weight: 700; transition: color 150ms ease, background 150ms ease, box-shadow 150ms ease; }
+.platform-tab:hover:not(.active) { color: var(--green-dark); background: rgba(255, 253, 247, 0.58); }
+.platform-tab.active { color: var(--green-dark); background: #fffdf7; box-shadow: 0 1px 3px rgba(66, 86, 58, 0.14); }
+.platform-tab.has-activity::after { content: ""; position: absolute; top: 5px; right: 5px; width: 5px; height: 5px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 2px #f3efe3; }
+.platform-tab.active.has-activity::after { box-shadow: 0 0 0 2px #fffdf7; }
 .accounts-count:not(:empty) { padding: 2px 7px; color: #5f8a5b; border: 1px solid #d3e2c6; border-radius: 999px; background: #f1f7ea; font: 700 10px Bahnschrift, sans-serif; }
 .icon-action { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; color: #669060; border: 1px solid transparent; border-radius: 50%; background: transparent; transition: color 150ms ease, background 150ms ease, border-color 150ms ease; }
 .icon-action:hover:not(:disabled) { color: #3f7c3e; border-color: #d6e3cb; background: #f1f7ea; }
 .icon-action svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .icon-action.spinning svg { animation: spin 700ms linear infinite; }
+.wechat-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; padding: 7px 11px; color: #5b6255; border: 1px solid #e1decf; border-radius: 10px; background: #f7f4ea; font-size: 10px; line-height: 1.45; }
+.wechat-dot { flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%; background: #c59b4e; }
+.wechat-dot.online { background: var(--green); box-shadow: 0 0 0 3px #e3efd8; }
+.wechat-bar-text { min-width: 0; overflow-wrap: anywhere; }
 
 .plot-list { margin: 0; padding: 0; list-style: none; }
 .plot {
@@ -315,7 +326,7 @@ button:focus-visible, .switch-field input:focus-visible + i, .protocol-toggle in
 
 .plot-who { min-width: 0; }
 .plot-who strong { display: block; overflow: hidden; color: #33392f; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
-.plot-who span { display: block; margin-top: 3px; color: #8a8d83; font: 10px Bahnschrift, "Microsoft YaHei UI", sans-serif; letter-spacing: 0.02em; }
+.plot-who span { display: block; margin-top: 3px; overflow: hidden; color: #8a8d83; font: 10px Bahnschrift, "Microsoft YaHei UI", sans-serif; letter-spacing: 0.02em; text-overflow: ellipsis; white-space: nowrap; }
 .plot-state { min-width: 0; }
 .plot-state b { display: flex; align-items: baseline; gap: 7px; color: #8a8d83; font-size: 11px; }
 .plot-state time { color: #a3a59b; font: 400 10px Bahnschrift, sans-serif; }
@@ -456,6 +467,7 @@ button:focus-visible, .switch-field input:focus-visible + i, .protocol-toggle in
 }
 .manual-account .field { margin: 0; }
 .manual-account .save-action { margin: 0; height: 36px; }
+.wechat-create { margin-top: 10px; padding-top: 10px; border-top: 1px dashed #e2ddcd; }
 
 .confirm-sync {
   position: fixed;

@@ -1,8 +1,36 @@
+use super::LocalWeChatStatus;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{
     path::PathBuf,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
+
+pub fn detect_local_wechat() -> LocalWeChatStatus {
+    let wechat = pgrep_exact("WeChat");
+    let mini_program = pgrep_exact("WeChatAppEx");
+    let process_name = if wechat {
+        "WeChat".to_owned()
+    } else if mini_program {
+        "WeChatAppEx".to_owned()
+    } else {
+        String::new()
+    };
+    LocalWeChatStatus {
+        running: wechat || mini_program,
+        mini_program_running: mini_program,
+        process_name,
+    }
+}
+
+fn pgrep_exact(name: &str) -> bool {
+    Command::new("/usr/bin/pgrep")
+        .args(["-x", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
 
 pub fn login_keychain_path() -> PathBuf {
     dirs_login_keychain().unwrap_or_else(|| {

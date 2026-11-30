@@ -1,6 +1,13 @@
 # 更新日志
 
-## Unreleased
+## v0.3.0
+
+### 桌面端支持微信账号获取 Code 与同步好友
+
+- 新增 QQ / 微信平台切换：支持同时在同一本地代理会话下按平台隔离拦截 `/prod/ws` 登录请求，互不误触。
+- 自动检测本机微信运行状态（Windows 检查 `Weixin.exe` / `WeChat.exe` / `WeChatAppEx.exe`，macOS 检查 `WeChat` / `WeChatAppEx`），并从服务器拉取当前用户下的 `wx` 平台账号一键同步，或填写备注新增微信账号。
+- 从官方 `UserService.PlayerLogin` 的 `BasicInfo` 提取自身 `GID`、`openId`、昵称与头像（更新已有 `wx` 账号时核对 `GID` 与 `openId`，不一致则拒绝写入；新建时按同 `GID`/`openId` 自动复用或创建）。
+- 兼容微信客户端的 `FriendService.GetAll` 好友快照（并在被动等待超时后按平台主动补发 `GetAll`），继续使用数字好友 `GID` 同步至官方已知好友列表。
 
 ### Windows / macOS 双端桌面助手
 

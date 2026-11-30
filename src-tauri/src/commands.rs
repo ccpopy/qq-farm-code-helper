@@ -1,5 +1,5 @@
 use crate::{
-    app_state::AppCore,
+    app_state::{AppCore, WeChatAccountsResponse},
     qq_identity::{self, LocalQqIdentity},
     server_sync::{ConnectionInfo, ServerClient},
     settings::{AppSettings, SettingsView},
@@ -129,6 +129,34 @@ pub async fn sync_account(
         qq_identity::detect_selected_fast_async(core.login_history(), qq_number).await?
     };
     core.inner().clone().sync_account(app, identity).await
+}
+
+#[tauri::command]
+pub async fn list_wechat_accounts(
+    core: State<'_, Arc<AppCore>>,
+) -> Result<WeChatAccountsResponse, String> {
+    core.list_wechat_accounts().await
+}
+
+#[tauri::command]
+pub async fn sync_wechat_account(
+    core: State<'_, Arc<AppCore>>,
+    app: AppHandle,
+    account_id: Option<String>,
+    account_name: Option<String>,
+    expected_gid: Option<String>,
+    expected_open_id: Option<String>,
+) -> Result<(), String> {
+    core.inner()
+        .clone()
+        .sync_wechat_account(
+            app,
+            account_id,
+            account_name,
+            expected_gid,
+            expected_open_id,
+        )
+        .await
 }
 
 #[tauri::command]

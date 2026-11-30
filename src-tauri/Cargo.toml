@@ -1,6 +1,6 @@
 [package]
 name = "qq-farm-code-helper"
-version = "0.2.9"
+version = "0.3.0"
 description = "Windows / macOS QQ 农场一次性 Code 本地获取助手"
 authors = ["ccpopy"]
 edition = "2024"
@@ -37,6 +37,7 @@ keyring = { version = "3.6.3", default-features = false, features = ["windows-na
 windows = { version = "0.61.3", features = [
   "Win32_Foundation",
   "Win32_System_Com",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Threading",
   "Win32_UI_Accessibility",
   "Win32_UI_WindowsAndMessaging",

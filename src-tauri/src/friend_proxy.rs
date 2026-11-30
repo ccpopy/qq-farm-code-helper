@@ -2,9 +2,9 @@ use crate::{
     certificates::TARGET_HOST,
     friend_capture::{
         CapturedFriendReply, CapturedLoginIdentity, FriendReplyKind, ServerFriendInspector,
-        encode_empty_sync_all_request,
+        encode_empty_get_all_request, encode_empty_sync_all_request,
     },
-    proxy::read_headers,
+    proxy::{CapturePlatform, read_headers},
 };
 use rustls::ClientConfig;
 use std::{
@@ -38,12 +38,13 @@ pub(crate) async fn relay_target_websocket<S>(
     client: S,
     request_headers: Vec<u8>,
     upstream_tls: Arc<ClientConfig>,
+    platform: CapturePlatform,
 ) -> Result<FriendCaptureOutcome, String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (client, upstream) = open_target_websocket(client, request_headers, upstream_tls).await?;
-    relay_websocket(client, upstream).await
+    relay_websocket(client, upstream, platform).await
 }
 
 pub(crate) async fn open_target_websocket<S>(
@@ -135,11 +136,20 @@ async fn connect_target_tls(
     .map_err(|error| format!("验证 QQ 农场网关 TLS 失败: {error}"))
 }
 
-async fn relay_websocket<C, U>(client: C, upstream: U) -> Result<FriendCaptureOutcome, String>
+async fn relay_websocket<C, U>(
+    client: C,
+    upstream: U,
+    platform: CapturePlatform,
+) -> Result<FriendCaptureOutcome, String>
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
+    let platform_label = platform.label();
+    let snapshot_method = match platform {
+        CapturePlatform::Qq => "SyncAll",
+        CapturePlatform::Wx => "GetAll",
+    };
     let (client_reader, client_writer) = tokio::io::split(client);
     let (upstream_reader, upstream_writer) = tokio::io::split(upstream);
     let (injection_sender, injection_receiver) = mpsc::channel(1);
@@ -164,16 +174,18 @@ where
     loop {
         tokio::select! {
             result = &mut client_to_server => {
-                return transport_ended("QQ 客户端到官方网关", result, fallback_gids, own_identity.get().cloned());
+                return transport_ended("客户端到官方网关", result, fallback_gids, own_identity.get().cloned());
             }
             result = &mut server_to_client => {
-                return transport_ended("官方网关到 QQ 客户端", result, fallback_gids, own_identity.get().cloned());
+                return transport_ended("官方网关到客户端", result, fallback_gids, own_identity.get().cloned());
             }
             reply = reply_receiver.recv() => {
                 let Some(reply) = reply else {
                     return Err("官方好友响应捕获通道已关闭".to_owned());
                 };
-                if reply.kind == FriendReplyKind::SyncAll && !reply.gids.is_empty() {
+                if matches!(reply.kind, FriendReplyKind::SyncAll | FriendReplyKind::GetAll)
+                    && !reply.gids.is_empty()
+                {
                     return Ok(capture_outcome(&own_identity, reply.gids, None));
                 }
                 merge_gids(&mut fallback_gids, &mut fallback_seen, &reply.gids);
@@ -186,36 +198,40 @@ where
         return Ok(capture_outcome(
             &own_identity,
             fallback_gids,
-            Some("QQ 客户端未返回 SyncAll，已采用官方 GetGameFriends 响应中的 GID".to_owned()),
+            Some(format!(
+                "{platform_label} 客户端未返回 {snapshot_method}，已采用官方 GetGameFriends 响应中的 GID"
+            )),
         ));
     }
 
     let server_seq = latest_server_seq.load(Ordering::Relaxed);
-    let (active_client_seq, active_frame) = build_active_sync_all_frame(server_seq)?;
+    let (active_client_seq, active_frame) =
+        build_active_friend_request_frame(platform, server_seq)?;
     injection_sender
         .send(active_frame)
         .await
-        .map_err(|_| "QQ 官方连接已结束，无法主动发起 SyncAll".to_owned())?;
+        .map_err(|_| format!("{platform_label} 官方连接已结束，无法主动发起 {snapshot_method}"))?;
 
     let active_wait = sleep(ACTIVE_CAPTURE_WAIT);
     tokio::pin!(active_wait);
     loop {
         tokio::select! {
             result = &mut client_to_server => {
-                return transport_ended("QQ 客户端到官方网关", result, fallback_gids, own_identity.get().cloned());
+                return transport_ended("客户端到官方网关", result, fallback_gids, own_identity.get().cloned());
             }
             result = &mut server_to_client => {
-                return transport_ended("官方网关到 QQ 客户端", result, fallback_gids, own_identity.get().cloned());
+                return transport_ended("官方网关到客户端", result, fallback_gids, own_identity.get().cloned());
             }
             reply = reply_receiver.recv() => {
                 let Some(reply) = reply else {
                     return Err("官方好友响应捕获通道已关闭".to_owned());
                 };
-                if reply.kind == FriendReplyKind::SyncAll {
+                if matches!(reply.kind, FriendReplyKind::SyncAll | FriendReplyKind::GetAll) {
                     if !reply.gids.is_empty() {
                         let warning = (reply.client_seq == active_client_seq).then(|| {
-                            "QQ 客户端未主动触发 SyncAll，已由 Helper 通过当前官方会话发起"
-                                .to_owned()
+                            format!(
+                                "{platform_label} 客户端未主动触发 {snapshot_method}，已由 Helper 通过当前官方会话发起"
+                            )
                         });
                         return Ok(capture_outcome(&own_identity, reply.gids, warning));
                     }
@@ -223,10 +239,9 @@ where
                         return Ok(capture_outcome(
                             &own_identity,
                             Vec::new(),
-                            Some(
-                                "QQ 客户端未主动触发 SyncAll；Helper 主动请求成功，但官方返回 0 位好友"
-                                    .to_owned(),
-                            ),
+                            Some(format!(
+                                "{platform_label} 客户端未主动触发 {snapshot_method}；Helper 主动请求成功，但官方返回 0 位好友"
+                            )),
                         ));
                     }
                 }
@@ -237,19 +252,17 @@ where
                     return Ok(capture_outcome(
                         &own_identity,
                         Vec::new(),
-                        Some(
-                            "QQ 客户端未主动触发 SyncAll，Helper 主动请求后仍未收到可识别的官方好友响应"
-                                .to_owned(),
-                        ),
+                        Some(format!(
+                            "{platform_label} 客户端未主动触发 {snapshot_method}，Helper 主动请求后仍未收到可识别的官方好友响应"
+                        )),
                     ));
                 }
                 return Ok(capture_outcome(
                     &own_identity,
                     fallback_gids,
-                    Some(
-                        "主动 SyncAll 未返回好友，已采用官方 GetGameFriends 响应中的 GID"
-                            .to_owned(),
-                    ),
+                    Some(format!(
+                        "主动 {snapshot_method} 未返回好友，已采用官方 GetGameFriends 响应中的 GID"
+                    )),
                 ));
             }
         }
@@ -373,11 +386,21 @@ where
     }
 }
 
-fn build_active_sync_all_frame(server_seq: i64) -> Result<(i64, Vec<u8>), String> {
+fn build_active_friend_request_frame(
+    platform: CapturePlatform,
+    server_seq: i64,
+) -> Result<(i64, Vec<u8>), String> {
     let mut random = [0_u8; 4];
-    getrandom::fill(&mut random).map_err(|error| format!("生成 SyncAll 请求序号失败: {error}"))?;
+    getrandom::fill(&mut random).map_err(|error| format!("生成好友请求序号失败: {error}"))?;
     let client_seq = i64::from(u32::from_be_bytes(random) & 0x3FFF_FFFF) + 1_000_000_000;
-    let payload = encode_empty_sync_all_request(client_seq, server_seq, random_gateway_token()?);
+    let payload = match platform {
+        CapturePlatform::Qq => {
+            encode_empty_sync_all_request(client_seq, server_seq, random_gateway_token()?)
+        }
+        CapturePlatform::Wx => {
+            encode_empty_get_all_request(client_seq, server_seq, random_gateway_token()?)
+        }
+    };
     Ok((client_seq, masked_client_binary_frame(&payload)?))
 }
 

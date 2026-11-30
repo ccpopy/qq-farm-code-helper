@@ -131,6 +131,8 @@ fn main() {
             commands::open_capture_directory,
             commands::detect_local_qqs,
             commands::sync_account,
+            commands::list_wechat_accounts,
+            commands::sync_wechat_account,
             commands::confirm_account_sync,
             commands::dismiss_account_sync,
             commands::cancel_account_sync,

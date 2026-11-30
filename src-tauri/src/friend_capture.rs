@@ -9,6 +9,7 @@ const USER_SERVICE: &str = "gamepb.userpb.UserService";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FriendReplyKind {
+    GetAll,
     SyncAll,
     GetGameFriends,
 }
@@ -24,6 +25,8 @@ pub(crate) struct CapturedFriendReply {
 pub struct CapturedLoginIdentity {
     pub gid: String,
     pub open_id: String,
+    pub nickname: String,
+    pub avatar_url: String,
 }
 
 #[derive(Debug, Default)]
@@ -290,8 +293,12 @@ struct LoginReply {
 struct BasicInfo {
     #[prost(int64, tag = "1")]
     gid: i64,
+    #[prost(string, tag = "2")]
+    name: String,
     #[prost(string, tag = "6")]
     open_id: String,
+    #[prost(string, tag = "7")]
+    avatar_url: String,
 }
 
 struct MessageInspection {
@@ -336,6 +343,8 @@ fn extract_own_identity(meta: &GateMeta, body: &[u8]) -> Option<CapturedLoginIde
     (basic.gid > 0).then(|| CapturedLoginIdentity {
         gid: basic.gid.to_string(),
         open_id: basic.open_id,
+        nickname: basic.name,
+        avatar_url: basic.avatar_url,
     })
 }
 
@@ -344,6 +353,7 @@ fn extract_friend_reply(meta: &GateMeta, body: &[u8]) -> Option<CapturedFriendRe
         return None;
     }
     let kind = match meta.method_name.as_str() {
+        "GetAll" => FriendReplyKind::GetAll,
         "SyncAll" => FriendReplyKind::SyncAll,
         "GetGameFriends" => FriendReplyKind::GetGameFriends,
         _ => return None,
@@ -372,10 +382,37 @@ pub(crate) fn encode_empty_sync_all_request(
     server_seq: i64,
     token: String,
 ) -> Vec<u8> {
+    encode_empty_friend_request(
+        "SyncAll",
+        client_seq,
+        server_seq,
+        token,
+        SyncAllRequest {
+            open_ids: Vec::new(),
+        }
+        .encode_to_vec(),
+    )
+}
+
+pub(crate) fn encode_empty_get_all_request(
+    client_seq: i64,
+    server_seq: i64,
+    token: String,
+) -> Vec<u8> {
+    encode_empty_friend_request("GetAll", client_seq, server_seq, token, Vec::new())
+}
+
+fn encode_empty_friend_request(
+    method_name: &str,
+    client_seq: i64,
+    server_seq: i64,
+    token: String,
+    body: Vec<u8>,
+) -> Vec<u8> {
     GateEnvelope {
         meta: Some(GateMeta {
             service_name: FRIEND_SERVICE.to_owned(),
-            method_name: "SyncAll".to_owned(),
+            method_name: method_name.to_owned(),
             message_type: 1,
             client_seq,
             server_seq,
@@ -383,10 +420,7 @@ pub(crate) fn encode_empty_sync_all_request(
             error_message: String::new(),
             metadata: HashMap::new(),
         }),
-        body: SyncAllRequest {
-            open_ids: Vec::new(),
-        }
-        .encode_to_vec(),
+        body,
         token,
     }
     .encode_to_vec()
@@ -428,6 +462,8 @@ mod tests {
         name: String,
         #[prost(string, tag = "6")]
         open_id: String,
+        #[prost(string, tag = "7")]
+        avatar_url: String,
     }
 
     fn friend_message(method_name: &str, gids: &[i64], error_code: i64) -> Vec<u8> {
@@ -465,6 +501,7 @@ mod tests {
                 gid,
                 name: "测试农夫".to_owned(),
                 open_id: "private-open-id".to_owned(),
+                avatar_url: "https://example.com/avatar.png".to_owned(),
             }),
             time_now_millis: 1_700_000_000_000,
         };
@@ -536,6 +573,8 @@ mod tests {
             Some(CapturedLoginIdentity {
                 gid: "1027000001".to_owned(),
                 open_id: "private-open-id".to_owned(),
+                nickname: "测试农夫".to_owned(),
+                avatar_url: "https://example.com/avatar.png".to_owned(),
             })
         );
         assert_eq!(inspection.latest_server_seq, 13);
@@ -575,6 +614,8 @@ mod tests {
             Some(CapturedLoginIdentity {
                 gid: "1027000001".to_owned(),
                 open_id: "private-open-id".to_owned(),
+                nickname: "测试农夫".to_owned(),
+                avatar_url: "https://example.com/avatar.png".to_owned(),
             })
         );
         assert_eq!(inspection.friend_replies[0].gids, ["1027000001", "20001"]);
@@ -609,7 +650,9 @@ mod tests {
         envelope.body = LoginReply {
             basic: Some(BasicInfo {
                 gid: 1_027_000_002,
+                name: String::new(),
                 open_id: String::new(),
+                avatar_url: String::new(),
             }),
         }
         .encode_to_vec();
@@ -656,5 +699,57 @@ mod tests {
                 .open_ids
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn extracts_only_deduplicated_positive_gids_from_get_all() {
+        let payload = friend_message("GetAll", &[20_001, 20_002, 20_001, 0, -5], 0);
+        let frame = binary_frame(&payload);
+        let mut inspector = ServerFriendInspector::new();
+        let inspection = inspector.feed(&frame);
+
+        assert_eq!(
+            inspection.friend_replies,
+            vec![CapturedFriendReply {
+                kind: FriendReplyKind::GetAll,
+                client_seq: 17,
+                gids: vec!["20001".to_owned(), "20002".to_owned()],
+            }]
+        );
+    }
+
+    #[test]
+    fn extracts_wechat_basic_info_fields_from_player_login() {
+        let mut envelope =
+            GateEnvelope::decode(login_message(2_028_000_001, 0).as_slice()).unwrap();
+        envelope.meta.as_mut().unwrap().method_name = "PlayerLogin".to_owned();
+        let frame = binary_frame(&envelope.encode_to_vec());
+        let mut inspector = ServerFriendInspector::new();
+        let inspection = inspector.feed(&frame);
+
+        assert_eq!(
+            inspection.own_identity,
+            Some(CapturedLoginIdentity {
+                gid: "2028000001".to_owned(),
+                open_id: "private-open-id".to_owned(),
+                nickname: "测试农夫".to_owned(),
+                avatar_url: "https://example.com/avatar.png".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn builds_an_empty_get_all_request_with_supplied_sequences() {
+        let bytes = encode_empty_get_all_request(55, 89, "random-wx-token=".to_owned());
+        let envelope = GateEnvelope::decode(bytes.as_slice()).unwrap();
+        let meta = envelope.meta.unwrap();
+
+        assert_eq!(meta.service_name, FRIEND_SERVICE);
+        assert_eq!(meta.method_name, "GetAll");
+        assert_eq!(meta.message_type, 1);
+        assert_eq!(meta.client_seq, 55);
+        assert_eq!(meta.server_seq, 89);
+        assert_eq!(envelope.token, "random-wx-token=");
+        assert!(envelope.body.is_empty());
     }
 }

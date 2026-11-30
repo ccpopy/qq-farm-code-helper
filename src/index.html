@@ -22,9 +22,9 @@
       <div class="brand-copy">
         <p class="eyebrow">QQ FARM LOCAL TOOL</p>
         <h1>Code 获取助手</h1>
-        <p class="brand-subtitle" id="brandSubtitle">从本机 QQ 获取农场登录 Code</p>
+        <p class="brand-subtitle" id="brandSubtitle">从本机 QQ / 微信获取农场登录 Code</p>
       </div>
-      <button class="version-chip" id="versionChip" type="button" aria-label="应用版本">v0.2.9</button>
+      <button class="version-chip" id="versionChip" type="button" aria-label="应用版本">v0.3.0</button>
     </div>
   </header>
 
@@ -58,7 +58,7 @@
           </div>
           <div class="protocol-flow hidden" id="protocolFlow" aria-label="协议模式流程">
             <div><span>01</span><strong>代理端口</strong><small id="protocolFlowPort">8899</small></div>
-            <div><span>02</span><strong>监听连接</strong><small>QQ 农场</small></div>
+            <div><span>02</span><strong>监听连接</strong><small>QQ / 微信农场</small></div>
             <div><span>03</span><strong>写入日志</strong><small>会话目录</small></div>
             <div><span>04</span><strong>停止</strong><small>恢复网络</small></div>
           </div>
@@ -68,14 +68,24 @@
           <div class="accounts-heading">
             <div>
               <p class="section-label" id="accountsLabel">本机 QQ</p>
-              <h2 id="accountsHeading">本机账号 <span class="accounts-count" id="accountsCount"></span></h2>
+              <h2 id="accountsHeading"><span id="accountsHeadingText">本机账号</span> <span class="accounts-count" id="accountsCount"></span></h2>
             </div>
-            <button class="icon-action" id="detectQqButton" type="button" title="刷新本机账号" aria-label="刷新本机账号">
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M19 8a8 8 0 1 0 1 6"></path>
-                <path d="M19 3v5h-5"></path>
-              </svg>
-            </button>
+            <div class="accounts-heading-tools">
+              <div class="platform-tabs" role="tablist" aria-label="账号平台">
+                <button class="platform-tab active" id="tabQq" type="button" role="tab" aria-selected="true" data-platform="qq">QQ</button>
+                <button class="platform-tab" id="tabWx" type="button" role="tab" aria-selected="false" data-platform="wx">微信</button>
+              </div>
+              <button class="icon-action" id="detectQqButton" type="button" title="刷新本机账号" aria-label="刷新本机账号">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M19 8a8 8 0 1 0 1 6"></path>
+                  <path d="M19 3v5h-5"></path>
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="wechat-bar hidden" id="wechatBar" role="status">
+            <span class="wechat-dot" id="wechatDot" aria-hidden="true"></span>
+            <span class="wechat-bar-text" id="wechatStatusText">正在检测本机微信…</span>
           </div>
           <ul class="plot-list" id="plotList" aria-label="本机 QQ 账号"></ul>
           <div class="plot-empty hidden" id="plotEmpty">
@@ -88,6 +98,13 @@
               <input id="manualQqNumber" inputmode="numeric" maxlength="12" placeholder="填写 5 到 12 位 QQ 号" autocomplete="off">
             </label>
             <button class="save-action" id="useManualQqButton" type="submit">使用此账号</button>
+          </form>
+          <form class="manual-account wechat-create hidden" id="wechatNewForm">
+            <label class="field">
+              <span>新增微信账号</span>
+              <input id="wechatNewName" type="text" maxlength="40" placeholder="备注（留空默认用微信昵称，同步时按 GID 识别）" autocomplete="off">
+            </label>
+            <button class="save-action" id="wechatNewButton" type="submit">新增并同步</button>
           </form>
           <p class="accounts-note" id="accountsNote">启动代理后将持续复用同一网络会话：单账号切号自动准备同步，多账号可随时一键切换，完成后点“停止并恢复网络”结束。</p>
         </section>
@@ -175,7 +192,7 @@
                 <p class="section-label">APP UPDATE</p>
                 <h2 id="updateHeading">应用更新</h2>
               </div>
-              <span class="update-version" id="updateVersion">v0.2.9</span>
+              <span class="update-version" id="updateVersion">v0.3.0</span>
             </div>
             <p class="update-status" id="updateStatus" aria-live="polite">启动后自动检查 GitHub Release，也可以手动检查。</p>
             <p class="update-target" id="updateTarget">更新会保留当前程序所在目录。</p>

@@ -5,6 +5,7 @@ const elements = {
   accountName: document.querySelector('#accountName'),
   accountsCard: document.querySelector('#accountsCard'),
   accountsCount: document.querySelector('#accountsCount'),
+  accountsHeadingText: document.querySelector('#accountsHeadingText'),
   accountsLabel: document.querySelector('#accountsLabel'),
   accountsNote: document.querySelector('#accountsNote'),
   brandSubtitle: document.querySelector('#brandSubtitle'),
@@ -50,6 +51,8 @@ const elements = {
   statusTitle: document.querySelector('#statusTitle'),
   stopButton: document.querySelector('#stopButton'),
   syncOfficialFriends: document.querySelector('#syncOfficialFriends'),
+  tabQq: document.querySelector('#tabQq'),
+  tabWx: document.querySelector('#tabWx'),
   testButton: document.querySelector('#testButton'),
   toggleToken: document.querySelector('#toggleToken'),
   tokenHint: document.querySelector('#tokenHint'),
@@ -63,6 +66,12 @@ const elements = {
   updateTarget: document.querySelector('#updateTarget'),
   updateVersion: document.querySelector('#updateVersion'),
   versionChip: document.querySelector('#versionChip'),
+  wechatBar: document.querySelector('#wechatBar'),
+  wechatDot: document.querySelector('#wechatDot'),
+  wechatNewButton: document.querySelector('#wechatNewButton'),
+  wechatNewForm: document.querySelector('#wechatNewForm'),
+  wechatNewName: document.querySelector('#wechatNewName'),
+  wechatStatusText: document.querySelector('#wechatStatusText'),
 }
 
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
@@ -70,6 +79,7 @@ const identityPollInterval = 2000
 const protocolUnlockTarget = 5
 
 let identityMode = 'detect'
+let activePlatform = 'qq'
 let pendingConfirmQq = ''
 let currentPhase = 'idle'
 let currentCaptureDirectory = ''
@@ -78,7 +88,9 @@ let currentSession = {
   protocolMode: false,
   proxyPort: null,
   armedQq: null,
+  armedPlatform: null,
   target: null,
+  targetPlatform: null,
   detail: '',
 }
 let currentIdentityCandidates = []
@@ -86,11 +98,18 @@ let currentIdentityError = ''
 let consecutiveIdentityFailures = 0
 let hasIdentityResult = false
 let identityRequest = null
+let wechatAccounts = []
+let wechatLocalStatus = { running: false, miniProgramRunning: false, processName: '' }
+let wechatServerConfigured = false
+let wechatServerError = ''
+let hasWeChatResult = false
+let wechatRequest = null
+let wechatPendingNewName = ''
 let latestUpdate = null
 let updateDownloadInProgress = false
 let updateProxySaveQueue = Promise.resolve()
 let preferredQqNumber = ''
-let pendingSyncQq = null
+let pendingSyncTarget = null
 let modeSwitchPending = false
 let protocolModeUnlocked = false
 let protocolUnlockClicks = 0
@@ -98,11 +117,11 @@ let savedProtocolCapture = false
 let startPending = false
 let stopPending = false
 let toastSequence = 0
-// 本次运行中每个 QQ 的最近结果；停止代理后仍保留，方便对照哪些账号还没同步。
+// 本次运行中每个账号（QQ 号或 wx:<id>）的最近结果；停止代理后仍保留，方便对照哪些账号还没同步。
 const accountResults = new Map()
 // 正在后台捕获或向服务器同步的账号（可与下一个待命账号并发推进）。
 const accountSyncStates = new Map()
-// 每个 QQ 保留自己尚未清除的可复制 Code，切号不会互相覆盖。
+// 每个账号保留自己尚未清除的可复制 Code，切号不会互相覆盖。
 const codeQqNumbers = new Set()
 
 const toastIcons = {
@@ -325,20 +344,82 @@ function credentialStoreName() {
   return isManualIdentity() ? '钥匙串' : 'Windows 凭据管理器'
 }
 
+function isWeChatPlatformKey(targetKey) {
+  return String(targetKey || '').startsWith('wx:')
+}
+
+function targetPlatformForKey(targetKey, explicitPlatform) {
+  if (explicitPlatform)
+    return explicitPlatform
+  return isWeChatPlatformKey(targetKey) ? 'wx' : 'qq'
+}
+
+function platformHasLiveActivity(platform) {
+  const matches = key => targetPlatformForKey(key) === platform
+  if (pendingSyncTarget && matches(pendingSyncTarget))
+    return true
+  if (currentSession.active && !currentSession.protocolMode && currentSession.armedQq) {
+    const armedPlatform = currentSession.armedPlatform || targetPlatformForKey(currentSession.armedQq)
+    if (armedPlatform === platform)
+      return true
+  }
+  for (const key of accountSyncStates.keys()) {
+    if (matches(key))
+      return true
+  }
+  return false
+}
+
+function syncPlatformTabs() {
+  const qqActive = activePlatform === 'qq'
+  const wxActive = activePlatform === 'wx'
+  elements.tabQq.classList.toggle('active', qqActive)
+  elements.tabQq.setAttribute('aria-selected', String(qqActive))
+  elements.tabWx.classList.toggle('active', wxActive)
+  elements.tabWx.setAttribute('aria-selected', String(wxActive))
+  elements.tabQq.classList.toggle('has-activity', !qqActive && platformHasLiveActivity('qq'))
+  elements.tabWx.classList.toggle('has-activity', !wxActive && platformHasLiveActivity('wx'))
+}
+
 function applyPlatformCopy() {
   const manual = isManualIdentity()
-  elements.brandSubtitle.textContent = manual
-    ? '从 Mac QQ 获取农场登录 Code'
-    : '从 Windows QQ 获取农场登录 Code'
-  elements.accountsLabel.textContent = manual ? 'MACOS QQ' : 'WINDOWS QQ'
-  elements.detectQqButton.title = manual ? '刷新已用账号' : '重新检测 Windows QQ'
+  const isWx = activePlatform === 'wx'
+  elements.brandSubtitle.textContent = isWx
+    ? '从本机微信小游戏获取农场登录 Code'
+    : (manual ? '从 Mac QQ 获取农场登录 Code' : '从 Windows QQ 获取农场登录 Code')
+  elements.accountsLabel.textContent = isWx
+    ? 'WECHAT MINI PROGRAM'
+    : (manual ? 'MACOS QQ' : 'WINDOWS QQ')
+  elements.accountsHeadingText.textContent = isWx ? '微信账号' : '本机账号'
+  elements.detectQqButton.title = isWx
+    ? '刷新微信状态与服务器账号'
+    : (manual ? '刷新已用账号' : '重新检测 Windows QQ')
   elements.detectQqButton.setAttribute('aria-label', elements.detectQqButton.title)
-  elements.plotList.setAttribute('aria-label', manual ? '本机 QQ 账号' : 'Windows QQ 账号')
+  elements.plotList.setAttribute('aria-label', isWx ? '微信农场账号' : (manual ? '本机 QQ 账号' : 'Windows QQ 账号'))
   elements.accountName.placeholder = manual ? 'macOS QQ' : 'Windows QQ'
-  elements.manualAccount.classList.toggle('hidden', !manual)
-  elements.accountsNote.textContent = manual
-    ? '请先关掉 Surge 的系统代理（菜单栏 Surge 图标取消 Set as System Proxy）。填写当前 QQ 号后再进农场；捕获后会请你确认账号。'
-    : '启动代理后将持续复用同一网络会话：单账号切号自动准备同步，多账号可随时一键切换，完成后点“停止并恢复网络”结束。'
+  elements.manualAccount.classList.toggle('hidden', isWx || !manual)
+  elements.wechatBar.classList.toggle('hidden', !isWx)
+  elements.wechatNewForm.classList.toggle('hidden', !isWx)
+  elements.accountsNote.textContent = isWx
+    ? '选择服务器已有微信账号，或填写备注新增后点“新增并同步”。点击目标后再在微信打开「QQ经典农场」小程序；捕获后将核对 GID 与 OpenID，可随时切换 QQ 或微信账号。'
+    : (manual
+      ? '请先关掉 Surge 的系统代理（菜单栏 Surge 图标取消 Set as System Proxy）。填写当前 QQ 号后再进农场；捕获后会请你确认账号。'
+      : '启动代理后将持续复用同一网络会话：单账号切号自动准备同步，多账号可随时一键切换，完成后点“停止并恢复网络”结束。')
+  syncPlatformTabs()
+}
+
+function switchPlatform(platform) {
+  const next = platform === 'wx' ? 'wx' : 'qq'
+  if (activePlatform === next)
+    return
+  activePlatform = next
+  applyPlatformCopy()
+  renderAccounts()
+  syncTaskUi()
+  if (next === 'wx')
+    void loadWeChatAccounts({ notify: false })
+  else
+    void detectLocalQq({ notify: false })
 }
 
 function fillSettings(data) {
@@ -446,7 +527,15 @@ function syncTaskUi() {
     : (protocolMode ? '启动协议监听' : '启动代理')
   elements.stopButton.disabled = !currentSession.active || starting || stopPending || modeSwitchPending
   elements.cleanupButton.disabled = starting || stopPending || modeSwitchPending
+  syncWeChatFormState()
   syncModePresentation()
+}
+
+function syncWeChatFormState() {
+  const disabled = accountBusy() || isProtocolMode() || stopPending
+  elements.wechatNewName.disabled = disabled
+  elements.wechatNewButton.disabled = disabled
+  elements.wechatNewButton.textContent = elements.autoSync.checked ? '新增并同步' : '获取新号 Code'
 }
 
 function syncUpdateProxyHint() {
@@ -621,29 +710,80 @@ function detailLines(text) {
   return String(text || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean)
 }
 
+function wechatIdentityFromProfile(profile) {
+  if (!profile)
+    return null
+  return {
+    accountId: profile.accountId,
+    nickname: profile.accountName || profile.nickname || `微信账号 #${profile.accountId}`,
+    avatarUrl: profile.avatarUrl || '',
+    gid: profile.gid || '',
+    openId: profile.openId || '',
+  }
+}
+
+function wechatAccountByTargetKey(targetKey) {
+  if (!isWeChatPlatformKey(targetKey) || targetKey === 'wx:new')
+    return null
+  const accountId = targetKey.slice(3)
+  return wechatAccounts.find(account => account.accountId === accountId) || null
+}
+
+function identityByTarget(targetKey, explicitPlatform) {
+  const platform = targetPlatformForKey(targetKey, explicitPlatform)
+  if (platform === 'wx') {
+    const account = wechatAccountByTargetKey(targetKey)
+    if (account)
+      return wechatIdentityFromProfile(account)
+    if (targetKey === 'wx:new' && wechatPendingNewName)
+      return { nickname: wechatPendingNewName, avatarUrl: '' }
+    return null
+  }
+  return identityByQqNumber(targetKey)
+}
+
 function rememberAccountResult(status) {
-  const qq = status.target_qq
-  if (!qq)
+  const targetKey = status.target_qq
+  if (!targetKey)
     return
+  const platform = targetPlatformForKey(targetKey, status.target_platform)
   const lines = detailLines(status.detail)
-  const identity = identityByQqNumber(qq) || accountResults.get(qq)?.identity
+  const identity = identityByTarget(targetKey, platform) || accountResults.get(targetKey)?.identity
   if (status.phase === 'completed') {
     const profile = status.profile
     const summary = []
     if (profile?.gid)
       summary.push(`GID ${profile.gid}`)
     summary.push(...lines.filter(line => line.includes('好友')))
-    accountResults.set(qq, {
+    const entry = {
       state: profile ? 'success' : 'captured',
       label: profile ? '已同步' : 'Code 可复制',
       detail: summary.join(' · ') || lines[0] || '',
       at: new Date(),
       identity,
-    })
-    preferredQqNumber = qq
+    }
+    if (platform === 'wx' && profile?.accountId) {
+      const syncedKey = `wx:${profile.accountId}`
+      accountResults.set(syncedKey, {
+        ...entry,
+        identity: wechatIdentityFromProfile(profile) || identity,
+      })
+      if (targetKey === 'wx:new') {
+        accountResults.delete('wx:new')
+        codeQqNumbers.delete('wx:new')
+        elements.wechatNewName.value = ''
+        wechatPendingNewName = ''
+      }
+      void loadWeChatAccounts({ notify: false })
+    }
+    else {
+      accountResults.set(targetKey, entry)
+      if (platform === 'qq')
+        preferredQqNumber = targetKey
+    }
   }
   else if (status.phase === 'error' || status.phase === 'identity_changed') {
-    accountResults.set(qq, {
+    accountResults.set(targetKey, {
       state: 'failed',
       label: status.phase === 'identity_changed' ? '未同步' : '同步失败',
       detail: lines.filter(line => line !== 'Code 可复制').join(' · '),
@@ -653,18 +793,20 @@ function rememberAccountResult(status) {
   }
 }
 
-function liveAccountState(qq) {
-  if (pendingSyncQq === qq && !currentSession.active) {
+function liveAccountState(targetKey) {
+  const isWx = isWeChatPlatformKey(targetKey)
+  const openPrompt = isWx ? '在微信里打开「QQ经典农场」小程序' : '在这个 QQ 里打开农场'
+  if (pendingSyncTarget === targetKey && !currentSession.active) {
     return {
       state: 'working',
       label: '正在启动',
       detail: '正在安装临时证书，请在弹窗中确认',
     }
   }
-  if (currentSession.active && !currentSession.protocolMode && currentSession.armedQq === qq) {
+  if (currentSession.active && !currentSession.protocolMode && currentSession.armedQq === targetKey) {
     const detail = currentPhase === 'waiting_login'
-      ? (detailLines(currentSession.detail).slice(1).join(' · ') || '在这个 QQ 里打开农场')
-      : (elements.autoSync.checked ? '在这个 QQ 里打开农场；获取后自动同步' : '在这个 QQ 里打开农场；获取 Code')
+      ? (detailLines(currentSession.detail).slice(1).join(' · ') || openPrompt)
+      : (elements.autoSync.checked ? `${openPrompt}；获取后自动同步` : `${openPrompt}；获取 Code`)
     return {
       state: 'waiting',
       label: '等待打开农场',
@@ -672,7 +814,7 @@ function liveAccountState(qq) {
       phase: 'waiting_login',
     }
   }
-  const syncing = accountSyncStates.get(qq)
+  const syncing = accountSyncStates.get(targetKey)
   if (syncing) {
     const label = syncing.phase === 'syncing'
       ? '正在同步'
@@ -692,14 +834,83 @@ function accountBusy() {
     || stopPending
     || modeSwitchPending
     || currentPhase === 'preparing_proxy'
-    || Boolean(pendingSyncQq)
+    || Boolean(pendingSyncTarget)
 }
 
-function plotRows() {
-  const rows = currentIdentityCandidates.map(identity => ({ identity, online: true }))
-  for (const [qq, result] of accountResults) {
-    if (!rows.some(row => row.identity.qqNumber === qq))
-      rows.push({ identity: result.identity || { qqNumber: qq, nickname: '', avatarUrl: '' }, online: false })
+function qqPlotRows() {
+  const rows = currentIdentityCandidates.map(identity => ({
+    targetKey: identity.qqNumber,
+    name: identity.nickname || '未命名',
+    subtitle: `QQ ${identity.qqNumber}`,
+    avatarUrl: identity.avatarUrl || '',
+    online: true,
+    defaultIdleLabel: '未同步',
+    onSync: () => syncAccount(identity.qqNumber),
+  }))
+  for (const [key, result] of accountResults) {
+    if (isWeChatPlatformKey(key))
+      continue
+    if (!rows.some(row => row.targetKey === key)) {
+      rows.push({
+        targetKey: key,
+        name: result.identity?.nickname || '未命名',
+        subtitle: `QQ ${key} · 已退出登录`,
+        avatarUrl: result.identity?.avatarUrl || '',
+        online: false,
+        defaultIdleLabel: '未同步',
+        onSync: () => syncAccount(key),
+      })
+    }
+  }
+  return rows
+}
+
+function wechatAccountSubtitle(account) {
+  const parts = []
+  const displayName = account.accountName || account.nickname || ''
+  if (account.nickname && account.nickname !== displayName)
+    parts.push(account.nickname)
+  if (account.gid)
+    parts.push(`GID ${account.gid}`)
+  else if (account.openId)
+    parts.push(`OpenID ${account.openId.slice(0, 8)}…`)
+  else
+    parts.push(`ID ${account.accountId}`)
+  parts.push(account.running ? '运行中' : '已停止')
+  return parts.join(' · ')
+}
+
+function wechatPlotRows() {
+  const rows = wechatAccounts.map((account) => {
+    const targetKey = `wx:${account.accountId}`
+    const name = account.accountName || account.nickname || `微信账号 #${account.accountId}`
+    return {
+      targetKey,
+      name,
+      subtitle: wechatAccountSubtitle(account),
+      avatarUrl: account.avatarUrl || '',
+      online: true,
+      defaultIdleLabel: account.running ? '运行中' : '未同步',
+      onSync: () => syncWeChatAccount({
+        accountId: account.accountId,
+        accountName: name,
+        expectedGid: account.gid || null,
+        expectedOpenId: account.openId || null,
+      }),
+    }
+  })
+
+  if (liveAccountState('wx:new') || accountResults.has('wx:new') || codeQqNumbers.has('wx:new')) {
+    const newName = wechatPendingNewName || accountResults.get('wx:new')?.identity?.nickname || '新增微信账号'
+    rows.unshift({
+      targetKey: 'wx:new',
+      name: newName,
+      subtitle: '微信 · 新建账号',
+      avatarUrl: '',
+      online: true,
+      defaultIdleLabel: '未同步',
+      onSync: () => syncWeChatAccount({ accountId: null, accountName: newName }),
+    })
   }
   return rows
 }
@@ -708,11 +919,11 @@ function plotStepIndex(phase) {
   return { waiting_login: 0, code_captured: 1, awaiting_confirm: 1, syncing: 2 }[phase] ?? -1
 }
 
-function buildPlotRow({ identity, online }) {
-  const qq = identity.qqNumber
-  const live = liveAccountState(qq)
-  const result = accountResults.get(qq)
-  const view = live || result || { state: 'idle', label: '未同步', detail: '' }
+function buildPlotRow(row) {
+  const { targetKey, name, subtitle, avatarUrl, online, defaultIdleLabel, onSync } = row
+  const live = liveAccountState(targetKey)
+  const result = accountResults.get(targetKey)
+  const view = live || result || { state: 'idle', label: defaultIdleLabel || '未同步', detail: '' }
   const glyph = {
     idle: 'seed',
     waiting: 'sprout',
@@ -721,7 +932,6 @@ function buildPlotRow({ identity, online }) {
     captured: 'ripe',
     failed: 'wilted',
   }[view.state]
-  const name = identity.nickname || '未命名'
 
   const item = document.createElement('li')
   item.className = 'plot'
@@ -731,12 +941,12 @@ function buildPlotRow({ identity, online }) {
 
   const avatar = document.createElement('span')
   avatar.className = 'plot-avatar'
-  avatar.textContent = Array.from(name)[0]
-  if (identity.avatarUrl) {
+  avatar.textContent = Array.from(name)[0] || '?'
+  if (avatarUrl) {
     const image = document.createElement('img')
     image.alt = ''
     image.referrerPolicy = 'no-referrer'
-    image.src = identity.avatarUrl
+    image.src = avatarUrl
     image.addEventListener('error', () => image.remove())
     avatar.append(image)
   }
@@ -749,9 +959,10 @@ function buildPlotRow({ identity, online }) {
   who.className = 'plot-who'
   const nameElement = document.createElement('strong')
   nameElement.textContent = name
-  const qqElement = document.createElement('span')
-  qqElement.textContent = online ? `QQ ${qq}` : `QQ ${qq} · 已退出登录`
-  who.append(nameElement, qqElement)
+  const subElement = document.createElement('span')
+  subElement.textContent = subtitle
+  subElement.title = subtitle
+  who.append(nameElement, subElement)
 
   const state = document.createElement('div')
   state.className = 'plot-state'
@@ -774,7 +985,7 @@ function buildPlotRow({ identity, online }) {
   const anotherWaiting = currentSession.active
     && !currentSession.protocolMode
     && currentSession.armedQq
-    && currentSession.armedQq !== qq
+    && currentSession.armedQq !== targetKey
   if (view.state === 'waiting') {
     actions.append(plotButton('取消', 'plot-secondary', `取消同步 ${name}`, () => cancelAccountSync(), stopPending))
   }
@@ -784,10 +995,10 @@ function buildPlotRow({ identity, online }) {
       ? `重新${actionNoun}`
       : (anotherWaiting ? `切换${actionNoun}` : (elements.autoSync.checked ? '同步' : '获取 Code'))
     const disabled = !online || busy || protocolMode || stopPending
-    actions.append(plotButton(labelText, result ? 'plot-secondary' : 'plot-primary', `${labelText} ${name}`, () => syncAccount(qq), disabled))
+    actions.append(plotButton(labelText, result ? 'plot-secondary' : 'plot-primary', `${labelText} ${name}`, onSync, disabled))
   }
-  if (codeQqNumbers.has(qq) && !live)
-    actions.append(plotButton('复制 Code', 'plot-secondary', `复制 ${name} 的 Code`, () => copyCode(qq), false))
+  if (codeQqNumbers.has(targetKey) && !live)
+    actions.append(plotButton('复制 Code', 'plot-secondary', `复制 ${name} 的 Code`, () => copyCode(targetKey), false))
 
   item.append(avatar, who, state, actions)
 
@@ -818,34 +1029,83 @@ function plotButton(text, className, ariaLabel, onClick, disabled) {
   return button
 }
 
+function renderWeChatStatusBar() {
+  elements.wechatDot.classList.toggle('online', Boolean(wechatLocalStatus.running))
+  if (!hasWeChatResult) {
+    elements.wechatStatusText.textContent = '正在检测本机微信与服务器账号…'
+    return
+  }
+  let baseText
+  if (wechatLocalStatus.miniProgramRunning)
+    baseText = '已检测到本机微信及小程序运行中 · 可选择下方账号或新增后同步'
+  else if (wechatLocalStatus.running)
+    baseText = `已检测到本机微信运行中（${wechatLocalStatus.processName || 'WeChat'}）· 点同步后再打开农场小程序`
+  else
+    baseText = '未检测到本机微信进程 · 也可先点下方同步启动代理后再打开微信'
+
+  elements.wechatStatusText.textContent = wechatServerError
+    ? `${baseText} · 服务器拉取失败：${wechatServerError}`
+    : baseText
+}
+
 function renderAccounts() {
   const protocolMode = isProtocolMode()
   elements.accountsCard.classList.toggle('hidden', protocolMode)
   if (protocolMode)
     return
-  const rows = plotRows()
+  const isWx = activePlatform === 'wx'
+  const rows = isWx ? wechatPlotRows() : qqPlotRows()
   const focusedLabel = document.activeElement?.closest('#plotList') ? document.activeElement.getAttribute('aria-label') : null
   elements.plotList.replaceChildren(...rows.map(buildPlotRow))
   if (focusedLabel) {
     const next = [...elements.plotList.querySelectorAll('button')].find(button => button.getAttribute('aria-label') === focusedLabel)
     next?.focus()
   }
-  elements.accountsCount.textContent = currentIdentityCandidates.length ? String(currentIdentityCandidates.length) : ''
+  const activeCount = isWx ? wechatAccounts.length : currentIdentityCandidates.length
+  elements.accountsCount.textContent = activeCount ? String(activeCount) : ''
   elements.plotEmpty.classList.toggle('hidden', rows.length > 0)
   if (!rows.length) {
-    elements.plotEmptyTitle.textContent = hasIdentityResult
-      ? (isManualIdentity() ? '还没有用过的 QQ 号' : '没有检测到已登录的 Windows QQ')
-      : (isManualIdentity() ? '填写 QQ 号开始同步' : '正在读取 Windows QQ')
-    elements.plotEmptyDetail.textContent = hasIdentityResult
-      ? (currentIdentityError || (isManualIdentity() ? '在上方填写当前登录的 QQ 号。' : '登录 QQ 后会自动出现在这里，无需刷新。'))
-      : (isManualIdentity() ? '历史用过的账号会出现在这里。' : '登录后的 QQ 会自动出现在这里。')
+    if (isWx) {
+      if (!hasWeChatResult) {
+        elements.plotEmptyTitle.textContent = '正在读取微信账号'
+        elements.plotEmptyDetail.textContent = '正在检测本机微信并拉取服务器已有的微信账号…'
+      }
+      else if (!wechatServerConfigured) {
+        const newAction = elements.autoSync.checked ? '新增并同步' : '获取新号 Code'
+        elements.plotEmptyTitle.textContent = '暂未配置服务器地址或 Token'
+        elements.plotEmptyDetail.textContent = `在下方保存服务器与 Token 后可拉取已有微信账号；也可直接在下方点击“${newAction}”。`
+      }
+      else if (wechatServerError) {
+        elements.plotEmptyTitle.textContent = '无法拉取服务器微信账号'
+        elements.plotEmptyDetail.textContent = wechatServerError
+      }
+      else {
+        elements.plotEmptyTitle.textContent = '服务器还没有微信账号'
+        elements.plotEmptyDetail.textContent = '在下方填写备注后点击“新增并同步”，再到微信打开「QQ经典农场」小程序即可。'
+      }
+    }
+    else {
+      elements.plotEmptyTitle.textContent = hasIdentityResult
+        ? (isManualIdentity() ? '还没有用过的 QQ 号' : '没有检测到已登录的 Windows QQ')
+        : (isManualIdentity() ? '填写 QQ 号开始同步' : '正在读取 Windows QQ')
+      elements.plotEmptyDetail.textContent = hasIdentityResult
+        ? (currentIdentityError || (isManualIdentity() ? '在上方填写当前登录的 QQ 号。' : '登录 QQ 后会自动出现在这里，无需刷新。'))
+        : (isManualIdentity() ? '历史用过的账号会出现在这里。' : '登录后的 QQ 会自动出现在这里。')
+    }
   }
+  if (isWx)
+    renderWeChatStatusBar()
+  syncPlatformTabs()
+  syncWeChatFormState()
   renderSessionTally()
 }
 
 function renderSessionTally() {
-  const synced = [...accountResults.values()].filter(result => result.state === 'success').length
-  const total = currentIdentityCandidates.length
+  const isWx = activePlatform === 'wx'
+  const synced = [...accountResults.entries()]
+    .filter(([key, result]) => result.state === 'success' && (isWx ? isWeChatPlatformKey(key) : !isWeChatPlatformKey(key)))
+    .length
+  const total = isWx ? wechatAccounts.length : currentIdentityCandidates.length
   const show = !isProtocolMode() && synced > 0
   elements.sessionTally.classList.toggle('hidden', !show)
   if (show)
@@ -871,6 +1131,16 @@ function showStatusToast(status) {
   })
 }
 
+function describeTarget(targetKey, explicitPlatform) {
+  const platform = targetPlatformForKey(targetKey, explicitPlatform)
+  const target = identityByTarget(targetKey, platform) || accountResults.get(targetKey)?.identity
+  if (platform === 'wx') {
+    const name = target?.nickname || wechatPendingNewName || (targetKey === 'wx:new' ? '新增微信账号' : targetKey.replace(/^wx:/, '微信 #'))
+    return `微信·${name}`
+  }
+  return target ? `${target.nickname || '未命名'}（QQ ${target.qqNumber}）` : `QQ ${targetKey}`
+}
+
 function sessionCopy(status) {
   if (status.protocol_mode)
     return { title: '协议模式', detail: `代理端口 ${status.proxy_port}` }
@@ -879,17 +1149,17 @@ function sessionCopy(status) {
   const port = status.proxy_port || elements.proxyPort.value || 8899
   const armedQq = status.armed_qq
   if (armedQq) {
-    const target = identityByQqNumber(armedQq)
-    const who = target ? `${target.nickname || '未命名'}（QQ ${target.qqNumber}）` : `QQ ${armedQq}`
+    const armedPlatform = status.armed_platform || targetPlatformForKey(armedQq)
+    const who = describeTarget(armedQq, armedPlatform)
+    const prompt = armedPlatform === 'wx' ? '在微信打开「QQ经典农场」小程序' : '在这个 QQ 里打开农场'
     return {
       title: `代理运行中 · 端口 ${port}`,
-      detail: `${who} · 在这个 QQ 里打开农场`,
+      detail: `${who} · ${prompt}`,
     }
   }
   if (accountSyncStates.size > 0) {
-    const [syncingQq] = accountSyncStates.keys()
-    const target = identityByQqNumber(syncingQq)
-    const who = target ? `${target.nickname || '未命名'}（QQ ${target.qqNumber}）` : `QQ ${syncingQq}`
+    const [syncingKey] = accountSyncStates.keys()
+    const who = describeTarget(syncingKey)
     const extra = accountSyncStates.size > 1 ? ` 等 ${accountSyncStates.size} 个账号` : ''
     return {
       title: `代理运行中 · 端口 ${port}`,
@@ -918,7 +1188,9 @@ function renderStatus(status, { notify = false } = {}) {
     protocolMode: Boolean(status.protocol_mode),
     proxyPort: status.proxy_port || null,
     armedQq: status.armed_qq || null,
+    armedPlatform: status.armed_platform || null,
     target: status.target_qq || null,
+    targetPlatform: status.target_platform || null,
     detail: status.detail || '',
   }
   const targetQq = status.target_qq
@@ -984,6 +1256,8 @@ async function saveSettings() {
       ? '协议模式设置已保存。'
       : '服务器地址、同步选项、更新下载方式和本地设置均已更新。'
     showMessage(message, { type: 'success', title: '设置已保存' })
+    if (activePlatform === 'wx')
+      void loadWeChatAccounts({ notify: false })
   }
   catch (error) {
     showMessage(String(error), { type: 'error', title: '保存设置失败' })
@@ -1038,11 +1312,11 @@ async function startCapture() {
 }
 
 async function syncAccount(qqNumber) {
-  if (pendingSyncQq || startPending || stopPending)
+  if (pendingSyncTarget || startPending || stopPending)
     return
   showMessage('')
   const firstStart = !currentSession.active
-  pendingSyncQq = qqNumber
+  pendingSyncTarget = qqNumber
   startPending = firstStart
   renderAccounts()
   syncTaskUi()
@@ -1062,10 +1336,88 @@ async function syncAccount(qqNumber) {
     showMessage(String(error), { type: 'error', title, duration: 10000 })
   }
   finally {
-    pendingSyncQq = null
+    pendingSyncTarget = null
     startPending = false
     renderAccounts()
     syncTaskUi()
+  }
+}
+
+async function syncWeChatAccount({ accountId = null, accountName = '', expectedGid = null, expectedOpenId = null } = {}) {
+  if (pendingSyncTarget || startPending || stopPending)
+    return
+  showMessage('')
+  const targetKey = accountId ? `wx:${accountId}` : 'wx:new'
+  const firstStart = !currentSession.active
+  pendingSyncTarget = targetKey
+  startPending = firstStart
+  if (!accountId)
+    wechatPendingNewName = String(accountName || '').trim()
+  renderAccounts()
+  syncTaskUi()
+  try {
+    if (firstStart) {
+      const saved = await invoke('save_settings', settingsPayload())
+      savedProtocolCapture = saved.settings.protocol_capture === true
+      elements.serverToken.value = ''
+    }
+    await invoke('sync_wechat_account', {
+      accountId: accountId || null,
+      accountName: accountName || null,
+      expectedGid: expectedGid || null,
+      expectedOpenId: expectedOpenId || null,
+    })
+  }
+  catch (error) {
+    const displayName = accountName || (accountId ? `微信账号 #${accountId}` : '新增微信账号')
+    const title = firstStart ? '无法启动微信同步' : `无法切换到 ${displayName}`
+    showMessage(String(error), { type: 'error', title, duration: 10000 })
+  }
+  finally {
+    pendingSyncTarget = null
+    startPending = false
+    renderAccounts()
+    syncTaskUi()
+  }
+}
+
+async function loadWeChatAccounts({ notify = true } = {}) {
+  if (notify && activePlatform === 'wx')
+    elements.detectQqButton.classList.add('spinning')
+  try {
+    if (!wechatRequest)
+      wechatRequest = invoke('list_wechat_accounts').finally(() => { wechatRequest = null })
+    const result = await wechatRequest
+    wechatLocalStatus = result?.localStatus || { running: false, miniProgramRunning: false, processName: '' }
+    wechatAccounts = Array.isArray(result?.accounts) ? result.accounts : []
+    wechatServerConfigured = Boolean(result?.serverConfigured)
+    wechatServerError = result?.serverError || ''
+    hasWeChatResult = true
+    if (activePlatform === 'wx')
+      renderAccounts()
+    if (notify) {
+      const localSummary = wechatLocalStatus.running ? '已检测到本机微信' : '未检测到本机微信'
+      const serverSummary = wechatServerError
+        ? `拉取服务器失败：${wechatServerError}`
+        : (wechatServerConfigured ? `拉取到 ${wechatAccounts.length} 个微信账号` : '服务器未配置（可本地获取 Code）')
+      showToast(`${localSummary} · ${serverSummary}`, {
+        type: wechatServerError ? 'warning' : 'success',
+        title: '微信状态已刷新',
+        id: 'wechat-refresh',
+      })
+    }
+  }
+  catch (error) {
+    hasWeChatResult = true
+    wechatServerError = String(error)
+    if (activePlatform === 'wx')
+      renderAccounts()
+    if (notify)
+      showMessage(String(error), { type: 'warning', title: '刷新微信账号失败', duration: 9000, id: 'wechat-refresh' })
+  }
+  finally {
+    if (notify && activePlatform === 'wx')
+      elements.detectQqButton.classList.remove('spinning')
   }
 }
 
@@ -1216,7 +1568,7 @@ function isTransientIdentityError(message) {
 }
 
 async function detectLocalQq({ notify = true } = {}) {
-  if (notify)
+  if (notify && activePlatform === 'qq')
     elements.detectQqButton.classList.add('spinning')
   try {
     if (!identityRequest)
@@ -1228,7 +1580,7 @@ async function detectLocalQq({ notify = true } = {}) {
     hasIdentityResult = true
     currentIdentityError = ''
     currentIdentityCandidates = next
-    if (changed)
+    if (changed && activePlatform === 'qq')
       renderAccounts()
     if (notify)
       showToast(next.length ? `检测到 ${next.length} 个已登录的 QQ。` : (isManualIdentity() ? '还没有已用过的 QQ 号，请先填写。' : '没有检测到已登录的 Windows QQ。'), { type: next.length ? 'success' : 'warning', title: '账号列表已刷新', id: 'identity-unavailable' })
@@ -1242,30 +1594,39 @@ async function detectLocalQq({ notify = true } = {}) {
     hasIdentityResult = true
     currentIdentityCandidates = []
     currentIdentityError = message
-    if (changed)
+    if (changed && activePlatform === 'qq')
       renderAccounts()
     if (notify)
       showMessage(message, { type: 'warning', title: '未检测到可确认的 QQ', duration: 9000, id: 'identity-unavailable' })
   }
   finally {
-    if (notify)
+    if (notify && activePlatform === 'qq')
       elements.detectQqButton.classList.remove('spinning')
   }
 }
 
 function startIdentityMonitor() {
   const refresh = () => {
-    if (!document.hidden)
+    if (document.hidden)
+      return
+    if (activePlatform === 'qq')
       void detectLocalQq({ notify: false })
   }
   window.setInterval(refresh, identityPollInterval)
-  window.addEventListener('focus', refresh)
+  window.addEventListener('focus', () => {
+    if (document.hidden)
+      return
+    if (activePlatform === 'wx')
+      void loadWeChatAccounts({ notify: false })
+    else
+      void detectLocalQq({ notify: false })
+  })
   document.addEventListener('visibilitychange', refresh)
 }
 
 function showConfirmSync(status) {
   pendingConfirmQq = status.target_qq || ''
-  elements.confirmSyncDetail.textContent = status.detail || `请确认 QQ ${pendingConfirmQq}`
+  elements.confirmSyncDetail.textContent = status.detail || `请确认同步 ${describeTarget(pendingConfirmQq, status.target_platform)}`
   elements.confirmSync.classList.remove('hidden')
 }
 
@@ -1318,6 +1679,12 @@ async function useManualQq(event) {
   void detectLocalQq({ notify: false })
 }
 
+async function createWeChatAccount(event) {
+  event.preventDefault()
+  const accountName = elements.wechatNewName.value.trim()
+  await syncWeChatAccount({ accountId: null, accountName })
+}
+
 async function bootstrap() {
   scrollArea.reset()
   await listen('capture-status', event => renderStatus(event.payload, { notify: true }))
@@ -1341,7 +1708,14 @@ elements.openCaptureDirectoryButton.addEventListener('click', openCaptureDirecto
 elements.stopButton.addEventListener('click', stopCapture)
 elements.cleanupButton.addEventListener('click', cleanupNetwork)
 elements.checkUpdateButton.addEventListener('click', () => checkForUpdate())
-elements.detectQqButton.addEventListener('click', () => detectLocalQq())
+elements.detectQqButton.addEventListener('click', () => {
+  if (activePlatform === 'wx')
+    void loadWeChatAccounts()
+  else
+    void detectLocalQq()
+})
+elements.tabQq.addEventListener('click', () => switchPlatform('qq'))
+elements.tabWx.addEventListener('click', () => switchPlatform('wx'))
 elements.installUpdateButton.addEventListener('click', installUpdate)
 elements.versionChip.addEventListener('click', handleVersionChipClick)
 elements.updateProxy.addEventListener('change', saveUpdateProxyPreference)
@@ -1363,6 +1737,7 @@ elements.protocolCapture.addEventListener('change', () => {
   void toggleProtocolMode()
 })
 elements.manualAccount.addEventListener('submit', useManualQq)
+elements.wechatNewForm.addEventListener('submit', createWeChatAccount)
 elements.confirmSyncButton.addEventListener('click', () => { void confirmPendingSync() })
 elements.copyOnlyButton.addEventListener('click', () => { void dismissPendingSync() })
 elements.proxyPort.addEventListener('input', () => {

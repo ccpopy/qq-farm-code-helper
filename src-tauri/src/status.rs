@@ -1,4 +1,4 @@
-use crate::server_sync::AccountProfile;
+use crate::{proxy::CapturePlatform, server_sync::AccountProfile};
 use serde::Serialize;
 use std::path::Path;
 
@@ -15,10 +15,14 @@ pub struct StatusPayload {
     pub protocol_mode: bool,
     /// 当前代理监听端口（仅会话运行期间有值）。
     pub proxy_port: Option<u16>,
-    /// 当前正在等待进入农场的布防 QQ 号。
+    /// 当前正在等待进入农场的布防目标标识（QQ 号或 wx:<id> / wx:new）。
     pub armed_qq: Option<String>,
-    /// 当前状态所属的 QQ 号，供前端把结果记到对应账号行。
+    /// 当前布防目标所属平台（"qq" / "wx"）。
+    pub armed_platform: Option<&'static str>,
+    /// 当前状态所属的目标标识，供前端把结果记到对应账号行。
     pub target_qq: Option<String>,
+    /// 当前状态目标所属平台（"qq" / "wx"）。
+    pub target_platform: Option<&'static str>,
     /// 协议会话的完整目录，独立于状态文案展示及复制。
     pub capture_directory: Option<String>,
 }
@@ -49,7 +53,9 @@ impl StatusPayload {
             protocol_mode: false,
             proxy_port: None,
             armed_qq: None,
+            armed_platform: None,
             target_qq: None,
+            target_platform: None,
             capture_directory: None,
         }
     }
@@ -59,9 +65,14 @@ impl StatusPayload {
         self
     }
 
-    pub fn with_target_qq(mut self, qq: impl Into<String>) -> Self {
-        self.target_qq = Some(qq.into());
+    pub fn with_target(mut self, target_key: impl Into<String>, platform: CapturePlatform) -> Self {
+        self.target_qq = Some(target_key.into());
+        self.target_platform = Some(platform.as_str());
         self
+    }
+
+    pub fn with_target_qq(self, qq: impl Into<String>) -> Self {
+        self.with_target(qq, CapturePlatform::Qq)
     }
 
     pub fn with_capture_directory(mut self, directory: &Path) -> Self {

@@ -1,14 +1,19 @@
 use crate::{
     certificates::CertificateManager,
+    platform::LocalWeChatStatus,
     protocol_capture::{CaptureSummary, ProtocolCaptureSession},
-    proxy::{self, ActiveProxyMode, CaptureArm, ProxyController},
+    proxy::{
+        self, ActiveProxyMode, CaptureArm, CapturePlatform, CaptureTarget, ProxyController,
+        WeChatSyncTarget,
+    },
     qq_identity::{self, LocalQqIdentity},
     qq_login_history::QqLoginHistory,
-    server_sync::{ServerClient, SyncAccountInput},
+    server_sync::{AccountProfile, ServerClient, SyncAccountInput, WeChatSyncInput},
     settings::{AppSettings, SettingsStore, SettingsView},
     status::StatusPayload,
     system_proxy::SystemProxyManager,
 };
+use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -25,6 +30,15 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeChatAccountsResponse {
+    pub local_status: LocalWeChatStatus,
+    pub accounts: Vec<AccountProfile>,
+    pub server_configured: bool,
+    pub server_error: Option<String>,
+}
+
 struct RuntimeState {
     starting: bool,
     cancellation: Option<CancellationToken>,
@@ -35,14 +49,16 @@ struct RuntimeState {
     capture_sender: Option<mpsc::Sender<proxy::CaptureEvent>>,
     proxy_port: u16,
     current_arm: Option<Arc<CaptureArm>>,
-    capture_hint: &'static str,
+    auto_sync: bool,
+    sync_official_friends: bool,
+    last_active_platform: CapturePlatform,
     attempted_qqs: HashSet<String>,
     dismissed_qqs: HashSet<String>,
     codes_by_qq: HashMap<String, String>,
     last_code_qq: Option<String>,
     identity_warning: Option<String>,
     protocol_session: Option<Arc<ProtocolCaptureSession>>,
-    pending_confirms: HashMap<String, (LocalQqIdentity, proxy::CapturedLogin)>,
+    pending_confirms: HashMap<String, (CaptureTarget, proxy::CapturedLogin)>,
     sync_tasks: JoinSet<()>,
     status: StatusPayload,
 }
@@ -59,7 +75,9 @@ impl Default for RuntimeState {
             capture_sender: None,
             proxy_port: 8899,
             current_arm: None,
-            capture_hint: "",
+            auto_sync: true,
+            sync_official_friends: true,
+            last_active_platform: CapturePlatform::Qq,
             attempted_qqs: HashSet::new(),
             dismissed_qqs: HashSet::new(),
             codes_by_qq: HashMap::new(),
@@ -164,8 +182,8 @@ impl AppCore {
         if runtime.cancellation.is_none() {
             return;
         }
-        let hint = capture_hint(settings.auto_sync, settings.sync_official_friends);
-        runtime.capture_hint = hint;
+        runtime.auto_sync = settings.auto_sync;
+        runtime.sync_official_friends = settings.sync_official_friends;
         if let Some(controller) = &runtime.proxy_controller {
             controller
                 .set_capture_friend_gids(settings.auto_sync && settings.sync_official_friends);
@@ -178,13 +196,15 @@ impl AppCore {
                 .filter(|arm| arm.is_active())
                 .cloned()
         {
+            let platform = arm.target.platform();
+            let hint = capture_hint(platform, settings.auto_sync, settings.sync_official_friends);
             let status = StatusPayload::new(
                 "waiting_login",
                 "等待农场登录",
-                waiting_login_detail(&arm.identity, hint),
+                waiting_login_detail(&arm.target, hint),
                 false,
             )
-            .with_target_qq(&arm.identity.qq_number);
+            .with_target(arm.target.target_key(), platform);
             emit_status(app, runtime, status);
         }
     }
@@ -244,8 +264,8 @@ impl AppCore {
             .with_capture_directory(session.directory());
             emit_status(app, &mut runtime, status);
         } else if !enabled && let Some(prev_session) = runtime.protocol_session.take() {
-            let hint = capture_hint(view.settings.auto_sync, view.settings.sync_official_friends);
-            runtime.capture_hint = hint;
+            runtime.auto_sync = view.settings.auto_sync;
+            runtime.sync_official_friends = view.settings.sync_official_friends;
             runtime.current_arm = None;
             runtime.identity_warning = None;
             controller.set_mode(ActiveProxyMode::CaptureCode {
@@ -301,13 +321,81 @@ impl AppCore {
             return Err("协议模式已开启，请先关闭协议模式".to_owned());
         }
         self.validate_sync_settings(&settings)?;
-        if self.arm_account(&app, &identity).await? {
+        let target = CaptureTarget::Qq(identity);
+        if self.arm_target(&app, &target).await? {
             return Ok(());
         }
         self.begin_start().await?;
-        let result = self
-            .start_proxy_session(app, settings, Some(identity))
-            .await;
+        let result = self.start_proxy_session(app, settings, Some(target)).await;
+        self.runtime.lock().await.starting = false;
+        result
+    }
+
+    pub async fn list_wechat_accounts(&self) -> Result<WeChatAccountsResponse, String> {
+        let local_status = tokio::task::spawn_blocking(crate::platform::detect_local_wechat)
+            .await
+            .unwrap_or_default();
+        let (settings, token) = self.settings.load_for_sync()?;
+        let Some(token) = token.filter(|value| !value.trim().is_empty()) else {
+            return Ok(WeChatAccountsResponse {
+                local_status,
+                accounts: Vec::new(),
+                server_configured: false,
+                server_error: None,
+            });
+        };
+        if settings.server_url.trim().is_empty() {
+            return Ok(WeChatAccountsResponse {
+                local_status,
+                accounts: Vec::new(),
+                server_configured: false,
+                server_error: None,
+            });
+        }
+        let client = ServerClient::new()?;
+        match client
+            .list_platform_accounts(&settings.server_url, &token, "wx")
+            .await
+        {
+            Ok(accounts) => Ok(WeChatAccountsResponse {
+                local_status,
+                accounts,
+                server_configured: true,
+                server_error: None,
+            }),
+            Err(error) => Ok(WeChatAccountsResponse {
+                local_status,
+                accounts: Vec::new(),
+                server_configured: true,
+                server_error: Some(error),
+            }),
+        }
+    }
+
+    pub async fn sync_wechat_account(
+        self: &Arc<Self>,
+        app: AppHandle,
+        account_id: Option<String>,
+        account_name: Option<String>,
+        expected_gid: Option<String>,
+        expected_open_id: Option<String>,
+    ) -> Result<(), String> {
+        let settings = self.settings.load()?;
+        if settings.protocol_capture {
+            return Err("协议模式已开启，请先关闭协议模式".to_owned());
+        }
+        self.validate_sync_settings(&settings)?;
+        let target = CaptureTarget::WeChat(build_wechat_target(
+            account_id,
+            account_name,
+            expected_gid,
+            expected_open_id,
+        ));
+        if self.arm_target(&app, &target).await? {
+            return Ok(());
+        }
+        self.begin_start().await?;
+        let result = self.start_proxy_session(app, settings, Some(target)).await;
         self.runtime.lock().await.starting = false;
         result
     }
@@ -317,29 +405,37 @@ impl AppCore {
         app: AppHandle,
         qq_number: String,
     ) -> Result<(), String> {
-        let qq_number = qq_number.trim().to_owned();
-        if qq_number.is_empty() {
-            return Err("请选择要确认的 QQ 账号".to_owned());
+        let target_key = qq_number.trim().to_owned();
+        if target_key.is_empty() {
+            return Err("请选择要确认的账号".to_owned());
         }
         let pending = {
             let mut runtime = self.runtime.lock().await;
-            runtime.pending_confirms.remove(&qq_number)
+            runtime.pending_confirms.remove(&target_key)
         };
-        let Some((identity, captured)) = pending else {
-            return Err(format!("没有 QQ {qq_number} 的待确认结果"));
+        let Some((target, captured)) = pending else {
+            return Err(format!("没有 {target_key} 的待确认结果"));
         };
         let (settings, token) = self.settings.load_for_sync()?;
         if !settings.auto_sync {
             self.publish(
                 &app,
                 StatusPayload::new("completed", "Code 可复制", "可继续选择其他账号", true)
-                    .with_target_qq(&qq_number),
+                    .with_target(target.target_key(), target.platform()),
             )
             .await;
             return Ok(());
         }
-        self.sync_captured_login(&app, &settings, token, &identity, &captured)
-            .await;
+        match &target {
+            CaptureTarget::Qq(identity) => {
+                self.sync_captured_login(&app, &settings, token, identity, &captured)
+                    .await;
+            }
+            CaptureTarget::WeChat(wx_target) => {
+                self.sync_captured_wechat_login(&app, &settings, token, wx_target, &captured)
+                    .await;
+            }
+        }
         Ok(())
     }
 
@@ -348,14 +444,19 @@ impl AppCore {
         app: AppHandle,
         qq_number: String,
     ) -> Result<(), String> {
-        let qq_number = qq_number.trim().to_owned();
-        if qq_number.is_empty() {
+        let target_key = qq_number.trim().to_owned();
+        if target_key.is_empty() {
             return Ok(());
         }
-        let code_available = {
+        let (platform, code_available) = {
             let mut runtime = self.runtime.lock().await;
-            runtime.pending_confirms.remove(&qq_number);
-            runtime.codes_by_qq.contains_key(&qq_number)
+            let removed = runtime.pending_confirms.remove(&target_key);
+            let platform = removed
+                .as_ref()
+                .map(|(target, _)| target.platform())
+                .unwrap_or_else(|| target_platform_from_key(&target_key));
+            let code_available = runtime.codes_by_qq.contains_key(&target_key);
+            (platform, code_available)
         };
         self.publish(
             &app,
@@ -365,17 +466,13 @@ impl AppCore {
                 "已保留 Code，未写入服务器",
                 code_available,
             )
-            .with_target_qq(&qq_number),
+            .with_target(target_key, platform),
         )
         .await;
         Ok(())
     }
 
-    async fn arm_account(
-        &self,
-        app: &AppHandle,
-        identity: &LocalQqIdentity,
-    ) -> Result<bool, String> {
+    async fn arm_target(&self, app: &AppHandle, target: &CaptureTarget) -> Result<bool, String> {
         let mut runtime = self.runtime.lock().await;
         if runtime.cancellation.is_none() {
             return Ok(false);
@@ -389,18 +486,23 @@ impl AppCore {
         if let Some(previous_arm) = runtime.current_arm.take() {
             previous_arm.try_cancel();
         }
-        let arm = CaptureArm::new(identity.clone());
+        let platform = target.platform();
+        let arm = CaptureArm::new(target.clone());
         controller.set_arm(Some(arm.clone()))?;
         runtime.current_arm = Some(arm);
-        runtime.dismissed_qqs.remove(&identity.qq_number);
+        runtime.last_active_platform = platform;
+        if let Some(identity) = target.qq_identity() {
+            runtime.dismissed_qqs.remove(&identity.qq_number);
+        }
         runtime.identity_warning = None;
+        let hint = capture_hint(platform, runtime.auto_sync, runtime.sync_official_friends);
         let status = StatusPayload::new(
             "waiting_login",
             "等待农场登录",
-            waiting_login_detail(identity, runtime.capture_hint),
+            waiting_login_detail(target, hint),
             false,
         )
-        .with_target_qq(&identity.qq_number);
+        .with_target(target.target_key(), platform);
         emit_status(app, &mut runtime, status);
         Ok(true)
     }
@@ -413,12 +515,15 @@ impl AppCore {
         if !arm.try_cancel() {
             return Err("已拦截到农场登录，正在处理，请稍候".to_owned());
         }
-        let qq_number = arm.identity.qq_number.clone();
+        let target = arm.target.clone();
         runtime.current_arm = None;
+        runtime.last_active_platform = target.platform();
         if let Some(controller) = &runtime.proxy_controller {
             let _ = controller.set_arm(None);
         }
-        runtime.dismissed_qqs.insert(qq_number);
+        if let Some(identity) = target.qq_identity() {
+            runtime.dismissed_qqs.insert(identity.qq_number.clone());
+        }
         runtime.identity_warning = None;
         emit_status(app, &mut runtime, ready_status());
         Ok(())
@@ -428,7 +533,7 @@ impl AppCore {
         self: &Arc<Self>,
         app: AppHandle,
         settings: AppSettings,
-        mut initial_identity: Option<LocalQqIdentity>,
+        mut initial_target: Option<CaptureTarget>,
     ) -> Result<(), String> {
         let preparing_detail = {
             #[cfg(target_os = "macos")]
@@ -461,7 +566,7 @@ impl AppCore {
 
         // 从「启动代理」进入普通模式时，若当前恰有 1 个在线 QQ 且满足自动同步条件，直接自动布防。
         if protocol_session.is_none()
-            && initial_identity.is_none()
+            && initial_target.is_none()
             && !qq_identity::is_manual_identity_mode()
             && self.validate_sync_settings(&settings).is_ok()
             && let Ok(Ok(identities)) = tokio::time::timeout(
@@ -471,7 +576,7 @@ impl AppCore {
             .await
             && identities.len() == 1
         {
-            initial_identity = identities.into_iter().next();
+            initial_target = identities.into_iter().next().map(CaptureTarget::Qq);
         }
 
         let cancellation = CancellationToken::new();
@@ -479,7 +584,7 @@ impl AppCore {
         let (sender, receiver) = mpsc::channel(16);
         let _ = std::fs::remove_file(&self.diagnostics_path);
 
-        let initial_arm = initial_identity.as_ref().cloned().map(CaptureArm::new);
+        let initial_arm = initial_target.as_ref().cloned().map(CaptureArm::new);
         let initial_mode = if let Some(session) = protocol_session.clone() {
             ActiveProxyMode::ProtocolCapture { session }
         } else {
@@ -497,7 +602,10 @@ impl AppCore {
             cancellation.clone(),
             controller.clone(),
         ));
-        let hint = capture_hint(settings.auto_sync, settings.sync_official_friends);
+        let active_platform = initial_target
+            .as_ref()
+            .map(CaptureTarget::platform)
+            .unwrap_or(CapturePlatform::Qq);
         self.store_session_transport(
             cancellation,
             task,
@@ -505,7 +613,9 @@ impl AppCore {
             sender,
             settings.proxy_port,
             initial_arm,
-            hint,
+            settings.auto_sync,
+            settings.sync_official_friends,
+            active_platform,
             protocol_session.clone(),
         )
         .await;
@@ -528,14 +638,16 @@ impl AppCore {
                 false,
             )
             .with_capture_directory(session.directory())
-        } else if let Some(identity) = initial_identity {
+        } else if let Some(target) = initial_target {
+            let platform = target.platform();
+            let hint = capture_hint(platform, settings.auto_sync, settings.sync_official_friends);
             StatusPayload::new(
                 "waiting_login",
                 "等待农场登录",
-                waiting_login_detail(&identity, hint),
+                waiting_login_detail(&target, hint),
                 false,
             )
-            .with_target_qq(identity.qq_number)
+            .with_target(target.target_key(), platform)
         } else {
             ready_status()
         };
@@ -621,17 +733,17 @@ impl AppCore {
 
     pub async fn captured_code(&self, qq_number: Option<&str>) -> Result<String, String> {
         let runtime = self.runtime.lock().await;
-        if let Some(qq) = qq_number.map(str::trim).filter(|value| !value.is_empty()) {
+        if let Some(target_key) = qq_number.map(str::trim).filter(|value| !value.is_empty()) {
             return runtime
                 .codes_by_qq
-                .get(qq)
+                .get(target_key)
                 .cloned()
-                .ok_or_else(|| format!("QQ {qq} 当前没有可复制的 Code"));
+                .ok_or_else(|| "该账号当前没有可复制的 Code".to_owned());
         }
         runtime
             .last_code_qq
             .as_deref()
-            .and_then(|qq| runtime.codes_by_qq.get(qq))
+            .and_then(|target_key| runtime.codes_by_qq.get(target_key))
             .cloned()
             .ok_or_else(|| "当前没有可复制的 Code".to_owned())
     }
@@ -686,8 +798,11 @@ impl AppCore {
 
     async fn handle_intercepted(&self, app: &AppHandle, arm: Arc<CaptureArm>) {
         let mut runtime = self.runtime.lock().await;
-        let qq = arm.identity.qq_number.clone();
-        runtime.attempted_qqs.insert(qq.clone());
+        let target_key = arm.target.target_key().to_owned();
+        let platform = arm.target.platform();
+        if platform == CapturePlatform::Qq {
+            runtime.attempted_qqs.insert(target_key.clone());
+        }
         if runtime
             .current_arm
             .as_ref()
@@ -696,7 +811,7 @@ impl AppCore {
             runtime.current_arm = None;
         }
         let status = StatusPayload::new("code_captured", "已获取 Code", "正在读取登录信息", false)
-            .with_target_qq(qq);
+            .with_target(target_key, platform);
         emit_status(app, &mut runtime, status);
     }
 
@@ -706,27 +821,34 @@ impl AppCore {
         arm: Arc<CaptureArm>,
         captured: proxy::CapturedLogin,
     ) {
-        let qq = arm.identity.qq_number.clone();
-        self.set_code(&qq, Some(captured.code.clone())).await;
+        let target_key = arm.target.target_key().to_owned();
+        let platform = arm.target.platform();
+        self.set_code(&target_key, Some(captured.code.clone()))
+            .await;
+        let confirm_stage_label = match platform {
+            CapturePlatform::Qq => "正在确认 QQ",
+            CapturePlatform::Wx => "正在准备同步",
+        };
         let captured_detail = if captured.friend_gids.is_empty() {
-            "Code 已获取\n正在确认 QQ".to_owned()
+            format!("Code 已获取\n{confirm_stage_label}")
         } else {
             format!(
-                "Code 已获取 · 好友 GID {} 个\n正在确认 QQ",
+                "Code 已获取 · 好友 GID {} 个\n{confirm_stage_label}",
                 captured.friend_gids.len()
             )
         };
         self.publish(
             app,
             StatusPayload::new("code_captured", "已获取 Code", captured_detail, true)
-                .with_target_qq(&qq),
+                .with_target(&target_key, platform),
         )
         .await;
 
         let (settings, token) = match self.settings.load_for_sync() {
             Ok(settings_and_token) => settings_and_token,
             Err(error) => {
-                self.record_failure_for(app, &qq, error, true).await;
+                self.record_failure_for(app, &target_key, platform, error, true)
+                    .await;
                 return;
             }
         };
@@ -734,45 +856,86 @@ impl AppCore {
             self.publish(
                 app,
                 StatusPayload::new("completed", "Code 可复制", "可继续选择其他账号", true)
-                    .with_target_qq(&qq),
+                    .with_target(&target_key, platform),
             )
             .await;
             return;
         }
 
-        if qq_identity::is_manual_identity_mode() {
-            {
-                let mut runtime = self.runtime.lock().await;
-                runtime
-                    .pending_confirms
-                    .insert(qq.clone(), (arm.identity.clone(), captured.clone()));
-            }
-            let gid_note = if captured_own_gid(&captured).is_some() {
-                "本次已取得自身 GID，同步时会与服务器账号核对。"
-            } else {
-                "本次无法核对 GID，请确认本机 QQ 与填写号码一致。"
-            };
-            self.publish(
-                app,
-                StatusPayload::new(
-                    "awaiting_confirm",
-                    "请确认同步账号",
-                    format!("QQ {qq}\n{gid_note}"),
-                    true,
-                )
-                .with_target_qq(&qq),
-            )
-            .await;
-            return;
-        }
-
-        match self.revalidate_identity_for(&arm.identity).await {
-            Ok(verified_identity) => {
-                self.sync_captured_login(app, &settings, token, &verified_identity, &captured)
+        match &arm.target {
+            CaptureTarget::Qq(identity) => {
+                if qq_identity::is_manual_identity_mode() {
+                    {
+                        let mut runtime = self.runtime.lock().await;
+                        runtime
+                            .pending_confirms
+                            .insert(target_key.clone(), (arm.target.clone(), captured.clone()));
+                    }
+                    let gid_note = if captured_own_gid(&captured).is_some() {
+                        "本次已取得自身 GID，同步时会与服务器账号核对。"
+                    } else {
+                        "本次无法核对 GID，请确认本机 QQ 与填写号码一致。"
+                    };
+                    self.publish(
+                        app,
+                        StatusPayload::new(
+                            "awaiting_confirm",
+                            "请确认同步账号",
+                            format!("QQ {}\n{gid_note}", identity.qq_number),
+                            true,
+                        )
+                        .with_target(&target_key, CapturePlatform::Qq),
+                    )
                     .await;
+                    return;
+                }
+
+                match self.revalidate_identity_for(identity).await {
+                    Ok(verified_identity) => {
+                        self.sync_captured_login(
+                            app,
+                            &settings,
+                            token,
+                            &verified_identity,
+                            &captured,
+                        )
+                        .await;
+                    }
+                    Err(reason) => {
+                        self.publish_identity_blocked(app, &target_key, &reason)
+                            .await;
+                    }
+                }
             }
-            Err(reason) => {
-                self.publish_identity_blocked(app, &qq, &reason).await;
+            CaptureTarget::WeChat(wx_target) => {
+                if qq_identity::is_manual_identity_mode() {
+                    {
+                        let mut runtime = self.runtime.lock().await;
+                        runtime
+                            .pending_confirms
+                            .insert(target_key.clone(), (arm.target.clone(), captured.clone()));
+                    }
+                    let gid_note = if let Some(gid) = captured_own_gid(&captured) {
+                        format!("本次已取得自身 GID（{gid}），同步时会与服务器微信账号核对。")
+                    } else {
+                        "请确认本机微信小游戏与目标服务器账号一致。".to_owned()
+                    };
+                    self.publish(
+                        app,
+                        StatusPayload::new(
+                            "awaiting_confirm",
+                            "请确认同步账号",
+                            format!("{}\n{gid_note}", wechat_display_label(wx_target, &captured)),
+                            true,
+                        )
+                        .with_target(&target_key, CapturePlatform::Wx),
+                    )
+                    .await;
+                    return;
+                }
+
+                self.sync_captured_wechat_login(app, &settings, token, wx_target, &captured)
+                    .await;
             }
         }
     }
@@ -825,6 +988,7 @@ impl AppCore {
                             .sync_official_friend_gids(
                                 app,
                                 qq,
+                                CapturePlatform::Qq,
                                 &profile,
                                 captured,
                                 &client,
@@ -842,17 +1006,111 @@ impl AppCore {
                 .await;
             }
             Err(error) => {
-                self.record_failure_for(app, qq, format!("同步失败：{error}\nCode 可复制"), true)
-                    .await;
+                self.record_failure_for(
+                    app,
+                    qq,
+                    CapturePlatform::Qq,
+                    format!("同步失败：{error}\nCode 可复制"),
+                    true,
+                )
+                .await;
             }
         }
     }
 
+    async fn sync_captured_wechat_login(
+        &self,
+        app: &AppHandle,
+        settings: &AppSettings,
+        token: Option<String>,
+        wx_target: &WeChatSyncTarget,
+        captured: &proxy::CapturedLogin,
+    ) {
+        let target_key = &wx_target.target_key;
+        self.publish(
+            app,
+            StatusPayload::new("syncing", "正在同步", "Code 已获取\n正在确认微信账号", true)
+                .with_target(target_key, CapturePlatform::Wx),
+        )
+        .await;
+        let result = async {
+            let token = token.ok_or_else(|| "未配置服务器 Token".to_owned())?;
+            let client = ServerClient::new()?;
+            let own_identity = captured.own_identity.as_ref();
+            let captured_nickname = own_identity
+                .map(|identity| identity.nickname.trim())
+                .filter(|value| !value.is_empty());
+            let captured_avatar_url = own_identity
+                .map(|identity| identity.avatar_url.trim())
+                .filter(|value| !value.is_empty());
+            let profile = client
+                .sync_wechat_code(
+                    &settings.server_url,
+                    &token,
+                    WeChatSyncInput {
+                        account_id: wx_target.account_id.as_deref(),
+                        account_name: &wx_target.account_name,
+                        code: &captured.code,
+                        captured_gid: captured_own_gid(captured),
+                        captured_open_id: captured_own_open_id(captured),
+                        captured_nickname,
+                        captured_avatar_url,
+                        expected_gid: wx_target.expected_gid.as_deref(),
+                        expected_open_id: wx_target.expected_open_id.as_deref(),
+                    },
+                )
+                .await?;
+            Ok::<_, String>((client, token, profile))
+        }
+        .await;
+        match result {
+            Ok((client, token, mut profile)) => {
+                apply_captured_identity(&mut profile, captured);
+                self.set_code(target_key, None).await;
+                let mut detail = sync_completion_detail_for_wechat(&profile);
+                if settings.sync_official_friends {
+                    detail.push_str(
+                        &self
+                            .sync_official_friend_gids(
+                                app,
+                                target_key,
+                                CapturePlatform::Wx,
+                                &profile,
+                                captured,
+                                &client,
+                                (&settings.server_url, &token),
+                            )
+                            .await,
+                    );
+                }
+                self.publish(
+                    app,
+                    StatusPayload::new("completed", "同步完成", detail, false)
+                        .with_profile(profile)
+                        .with_target(target_key, CapturePlatform::Wx),
+                )
+                .await;
+            }
+            Err(error) => {
+                self.record_failure_for(
+                    app,
+                    target_key,
+                    CapturePlatform::Wx,
+                    format!("同步失败：{error}\nCode 可复制"),
+                    true,
+                )
+                .await;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn sync_official_friend_gids(
         &self,
         app: &AppHandle,
-        qq_number: &str,
-        profile: &crate::server_sync::AccountProfile,
+        target_key: &str,
+        platform: CapturePlatform,
+        profile: &AccountProfile,
         captured: &proxy::CapturedLogin,
         client: &ServerClient,
         (server_url, token): (&str, &str),
@@ -876,7 +1134,7 @@ impl AppCore {
             app,
             StatusPayload::new("syncing", "正在同步好友", progress_detail, false)
                 .with_profile(profile.clone())
-                .with_target_qq(qq_number),
+                .with_target(target_key, platform),
         )
         .await;
 
@@ -971,7 +1229,9 @@ impl AppCore {
         capture_sender: mpsc::Sender<proxy::CaptureEvent>,
         proxy_port: u16,
         current_arm: Option<Arc<CaptureArm>>,
-        capture_hint: &'static str,
+        auto_sync: bool,
+        sync_official_friends: bool,
+        last_active_platform: CapturePlatform,
         protocol_session: Option<Arc<ProtocolCaptureSession>>,
     ) {
         let mut runtime = self.runtime.lock().await;
@@ -983,7 +1243,9 @@ impl AppCore {
         runtime.capture_sender = Some(capture_sender);
         runtime.proxy_port = proxy_port;
         runtime.current_arm = current_arm;
-        runtime.capture_hint = capture_hint;
+        runtime.auto_sync = auto_sync;
+        runtime.sync_official_friends = sync_official_friends;
+        runtime.last_active_platform = last_active_platform;
         runtime.attempted_qqs.clear();
         runtime.dismissed_qqs.clear();
         runtime.codes_by_qq.clear();
@@ -1069,6 +1331,17 @@ impl AppCore {
             if runtime.cancellation.is_none() || runtime.protocol_session.is_some() {
                 return;
             }
+            if runtime
+                .current_arm
+                .as_ref()
+                .is_some_and(|arm| arm.target.platform() != CapturePlatform::Qq)
+            {
+                return;
+            }
+            if runtime.current_arm.is_none() && runtime.last_active_platform != CapturePlatform::Qq
+            {
+                return;
+            }
             should_check_auto_arm(
                 &identities,
                 runtime.current_arm.as_deref(),
@@ -1097,24 +1370,32 @@ impl AppCore {
             if !current_arm.is_active() {
                 return;
             }
+            let Some(current_identity) = current_arm.target.qq_identity() else {
+                return;
+            };
             if let Some(refreshed) = identities
                 .iter()
-                .find(|id| id.qq_number == current_arm.identity.qq_number)
+                .find(|id| id.qq_number == current_identity.qq_number)
             {
-                if refreshed.nickname != current_arm.identity.nickname
-                    || refreshed.avatar_url != current_arm.identity.avatar_url
+                if refreshed.nickname != current_identity.nickname
+                    || refreshed.avatar_url != current_identity.avatar_url
                 {
                     current_arm.try_cancel();
-                    let next_arm = CaptureArm::new(refreshed.clone());
+                    let next_arm = CaptureArm::new(CaptureTarget::Qq(refreshed.clone()));
                     if controller.set_arm(Some(next_arm.clone())).is_ok() {
-                        runtime.current_arm = Some(next_arm);
+                        let hint = capture_hint(
+                            CapturePlatform::Qq,
+                            runtime.auto_sync,
+                            runtime.sync_official_friends,
+                        );
                         let status = StatusPayload::new(
                             "waiting_login",
                             "等待农场登录",
-                            waiting_login_detail(refreshed, runtime.capture_hint),
+                            waiting_login_detail(&next_arm.target, hint),
                             false,
                         )
                         .with_target_qq(&refreshed.qq_number);
+                        runtime.current_arm = Some(next_arm);
                         emit_status(app, &mut runtime, status);
                     }
                 }
@@ -1131,17 +1412,22 @@ impl AppCore {
                     false,
                 )
             {
-                let next_arm = CaptureArm::new(next_identity.clone());
+                let next_arm = CaptureArm::new(CaptureTarget::Qq(next_identity.clone()));
                 if controller.set_arm(Some(next_arm.clone())).is_ok() {
-                    runtime.current_arm = Some(next_arm);
-                    runtime.identity_warning = None;
+                    let hint = capture_hint(
+                        CapturePlatform::Qq,
+                        runtime.auto_sync,
+                        runtime.sync_official_friends,
+                    );
                     let status = StatusPayload::new(
                         "waiting_login",
                         "等待农场登录",
-                        waiting_login_detail(&next_identity, runtime.capture_hint),
+                        waiting_login_detail(&next_arm.target, hint),
                         false,
                     )
                     .with_target_qq(&next_identity.qq_number);
+                    runtime.current_arm = Some(next_arm);
+                    runtime.identity_warning = None;
                     emit_status(app, &mut runtime, status);
                     return;
                 }
@@ -1152,7 +1438,7 @@ impl AppCore {
             runtime.identity_warning = None;
             let detail = format!(
                 "QQ {} 已退出登录，请重新选择账号",
-                current_arm.identity.qq_number
+                current_identity.qq_number
             );
             emit_status(
                 app,
@@ -1162,7 +1448,8 @@ impl AppCore {
             return;
         }
 
-        if can_auto_arm
+        if runtime.last_active_platform == CapturePlatform::Qq
+            && can_auto_arm
             && let Some(candidate) = next_single_window_candidate(
                 &identities,
                 &runtime.attempted_qqs,
@@ -1170,17 +1457,22 @@ impl AppCore {
                 true,
             )
         {
-            let next_arm = CaptureArm::new(candidate.clone());
+            let next_arm = CaptureArm::new(CaptureTarget::Qq(candidate.clone()));
             if controller.set_arm(Some(next_arm.clone())).is_ok() {
-                runtime.current_arm = Some(next_arm);
-                runtime.identity_warning = None;
+                let hint = capture_hint(
+                    CapturePlatform::Qq,
+                    runtime.auto_sync,
+                    runtime.sync_official_friends,
+                );
                 let status = StatusPayload::new(
                     "waiting_login",
                     "等待农场登录",
-                    waiting_login_detail(&candidate, runtime.capture_hint),
+                    waiting_login_detail(&next_arm.target, hint),
                     false,
                 )
                 .with_target_qq(&candidate.qq_number);
+                runtime.current_arm = Some(next_arm);
+                runtime.identity_warning = None;
                 emit_status(app, &mut runtime, status);
             }
         }
@@ -1197,7 +1489,7 @@ impl AppCore {
         let Some(current_arm) = runtime.current_arm.as_ref() else {
             return;
         };
-        if !current_arm.is_active() {
+        if !current_arm.is_active() || current_arm.target.platform() != CapturePlatform::Qq {
             return;
         }
         let arm = runtime.current_arm.take().unwrap();
@@ -1310,14 +1602,15 @@ impl AppCore {
     async fn record_failure_for(
         &self,
         app: &AppHandle,
-        qq_number: &str,
+        target_key: &str,
+        platform: CapturePlatform,
         error: String,
         code_available: bool,
     ) -> String {
         self.publish(
             app,
             StatusPayload::new("error", "操作失败", &error, code_available)
-                .with_target_qq(qq_number),
+                .with_target(target_key, platform),
         )
         .await;
         error
@@ -1339,9 +1632,9 @@ fn should_check_auto_arm(
     }
     let only_qq = &identities[0].qq_number;
     match current_arm {
-        Some(arm) if arm.is_active() => {
-            arm.identity.qq_number != *only_qq && !dismissed_qqs.contains(only_qq)
-        }
+        Some(arm) if arm.is_active() => arm.target.qq_identity().is_some_and(|identity| {
+            identity.qq_number != *only_qq && !dismissed_qqs.contains(only_qq)
+        }),
         Some(_) => false,
         None => !attempted_qqs.contains(only_qq) && !dismissed_qqs.contains(only_qq),
     }
@@ -1377,15 +1670,11 @@ fn emit_status(app: &AppHandle, runtime: &mut RuntimeState, mut status: StatusPa
     if let Some(session) = protocol_session {
         status = status.with_capture_directory(session.directory());
     }
-    status.armed_qq = if status.session_active && !status.protocol_mode {
-        runtime
-            .current_arm
-            .as_ref()
-            .filter(|arm| arm.is_active())
-            .map(|arm| arm.identity.qq_number.clone())
-    } else {
-        None
-    };
+    let active_arm = (status.session_active && !status.protocol_mode)
+        .then(|| runtime.current_arm.as_ref().filter(|arm| arm.is_active()))
+        .flatten();
+    status.armed_qq = active_arm.map(|arm| arm.target.target_key().to_owned());
+    status.armed_platform = active_arm.map(|arm| arm.target.platform().as_str());
     runtime.status = status.clone();
     let _ = app.emit("capture-status", status);
 }
@@ -1395,7 +1684,7 @@ fn idle_status(protocol_mode: bool) -> StatusPayload {
         StatusPayload::new(
             "idle",
             "协议模式待启动",
-            "点击“启动协议监听”，再打开 QQ 农场。",
+            "点击“启动协议监听”，再打开 QQ 或微信农场。",
             false,
         )
     } else {
@@ -1407,23 +1696,93 @@ fn ready_status() -> StatusPayload {
     StatusPayload::new("ready", "代理运行中", "选择账号继续同步", false)
 }
 
-fn capture_hint(auto_sync: bool, sync_official_friends: bool) -> &'static str {
-    if auto_sync && sync_official_friends {
-        "在这个 QQ 里打开农场；获取 Code 和好友后自动同步"
-    } else if auto_sync {
-        "在这个 QQ 里打开农场；获取 Code 后自动同步"
-    } else {
-        "在这个 QQ 里打开农场；获取 Code"
+fn capture_hint(
+    platform: CapturePlatform,
+    auto_sync: bool,
+    sync_official_friends: bool,
+) -> &'static str {
+    match (platform, auto_sync, sync_official_friends) {
+        (CapturePlatform::Qq, true, true) => "在这个 QQ 里打开农场；获取 Code 和好友后自动同步",
+        (CapturePlatform::Qq, true, false) => "在这个 QQ 里打开农场；获取 Code 后自动同步",
+        (CapturePlatform::Qq, false, _) => "在这个 QQ 里打开农场；获取 Code",
+        (CapturePlatform::Wx, true, true) => {
+            "在微信里打开「QQ经典农场」小程序；获取 Code 和好友后自动同步"
+        }
+        (CapturePlatform::Wx, true, false) => {
+            "在微信里打开「QQ经典农场」小程序；获取 Code 后自动同步"
+        }
+        (CapturePlatform::Wx, false, _) => "在微信里打开「QQ经典农场」小程序；获取 Code",
     }
 }
 
-fn waiting_login_detail(identity: &LocalQqIdentity, hint: &str) -> String {
-    let nickname = if identity.nickname.is_empty() {
-        "未读取到昵称"
-    } else {
-        identity.nickname.as_str()
+fn waiting_login_detail(target: &CaptureTarget, hint: &str) -> String {
+    match target {
+        CaptureTarget::Qq(identity) => {
+            let nickname = if identity.nickname.is_empty() {
+                "未读取到昵称"
+            } else {
+                identity.nickname.as_str()
+            };
+            format!("QQ {}（{nickname}）\n{hint}", identity.qq_number)
+        }
+        CaptureTarget::WeChat(wx) => {
+            let name = if wx.account_name.is_empty() {
+                "新增微信账号".to_owned()
+            } else {
+                format!("微信·{}", wx.account_name)
+            };
+            format!("{name}\n{hint}")
+        }
+    }
+}
+
+fn build_wechat_target(
+    account_id: Option<String>,
+    account_name: Option<String>,
+    expected_gid: Option<String>,
+    expected_open_id: Option<String>,
+) -> WeChatSyncTarget {
+    let trimmed_opt = |value: Option<String>| {
+        value
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
     };
-    format!("QQ {}（{nickname}）\n{hint}", identity.qq_number)
+    let account_id = trimmed_opt(account_id);
+    let target_key = match &account_id {
+        Some(id) => format!("wx:{id}"),
+        None => "wx:new".to_owned(),
+    };
+    WeChatSyncTarget {
+        target_key,
+        account_id,
+        account_name: account_name
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default(),
+        expected_gid: trimmed_opt(expected_gid),
+        expected_open_id: trimmed_opt(expected_open_id),
+    }
+}
+
+fn target_platform_from_key(target_key: &str) -> CapturePlatform {
+    if target_key.starts_with("wx:") {
+        CapturePlatform::Wx
+    } else {
+        CapturePlatform::Qq
+    }
+}
+
+fn wechat_display_label(wx_target: &WeChatSyncTarget, captured: &proxy::CapturedLogin) -> String {
+    let captured_nick = captured
+        .own_identity
+        .as_ref()
+        .map(|identity| identity.nickname.trim())
+        .filter(|name| !name.is_empty());
+    match (wx_target.account_name.trim(), captured_nick) {
+        ("", Some(nick)) => format!("微信 {nick}"),
+        ("", None) => "新增微信账号".to_owned(),
+        (name, Some(nick)) if name != nick => format!("微信 {name}（{nick}）"),
+        (name, _) => format!("微信 {name}"),
+    }
 }
 
 fn protocol_listening_detail(proxy_port: u16) -> String {
@@ -1481,10 +1840,15 @@ fn friend_gids_without_self(captured_gids: &[String], own_gid: &str) -> Vec<Stri
         .collect()
 }
 
-fn apply_captured_identity(
-    profile: &mut crate::server_sync::AccountProfile,
-    captured: &proxy::CapturedLogin,
-) {
+fn apply_captured_identity(profile: &mut AccountProfile, captured: &proxy::CapturedLogin) {
+    if let Some(own) = captured.own_identity.as_ref() {
+        if profile.nickname.is_empty() && !own.nickname.trim().is_empty() {
+            profile.nickname = own.nickname.trim().to_owned();
+        }
+        if profile.avatar_url.is_empty() && !own.avatar_url.trim().is_empty() {
+            profile.avatar_url = own.avatar_url.trim().to_owned();
+        }
+    }
     if let Some(gid) = captured_own_gid(captured) {
         profile.gid = gid.to_owned();
         // Both values must come from this login, never mix an old remote OpenID
@@ -1502,16 +1866,28 @@ fn captured_own_gid(captured: &proxy::CapturedLogin) -> Option<&str> {
     .then_some(gid)
 }
 
-fn sync_completion_detail(
-    profile: &crate::server_sync::AccountProfile,
-    locked_identity: &LocalQqIdentity,
-) -> String {
+fn captured_own_open_id(captured: &proxy::CapturedLogin) -> Option<&str> {
+    let open_id = captured.own_identity.as_ref()?.open_id.trim();
+    (!open_id.is_empty()).then_some(open_id)
+}
+
+fn sync_completion_detail(profile: &AccountProfile, locked_identity: &LocalQqIdentity) -> String {
+    let remote = format_remote_identity_summary(profile);
+    format!("{remote}\nQQ {}", locked_identity.qq_number)
+}
+
+fn sync_completion_detail_for_wechat(profile: &AccountProfile) -> String {
+    let remote = format_remote_identity_summary(profile);
+    format!("{remote}\n微信（ID {}）", profile.account_id)
+}
+
+fn format_remote_identity_summary(profile: &AccountProfile) -> String {
     let remote_name = if profile.nickname.is_empty() {
         profile.account_name.as_str()
     } else {
         profile.nickname.as_str()
     };
-    let remote = if profile.has_game_identity() {
+    if profile.has_game_identity() {
         let identity = if !profile.gid.is_empty() {
             format!("GID {}", profile.gid)
         } else {
@@ -1523,8 +1899,7 @@ fn sync_completion_detail(
         format!("{remote_name} · {identity}")
     } else {
         format!("{remote_name} · 等待 GID/OpenID")
-    };
-    format!("{remote}\nQQ {}", locked_identity.qq_number)
+    }
 }
 
 #[cfg(test)]
@@ -1543,11 +1918,29 @@ mod tests {
 
     #[test]
     fn waiting_copy_names_the_account_and_next_step() {
-        let detail = waiting_login_detail(&identity("3170105001", "落"), capture_hint(true, false));
+        let target = CaptureTarget::Qq(identity("3170105001", "落"));
+        let detail = waiting_login_detail(&target, capture_hint(CapturePlatform::Qq, true, false));
 
         assert_eq!(
             detail,
             "QQ 3170105001（落）\n在这个 QQ 里打开农场；获取 Code 后自动同步"
+        );
+    }
+
+    #[test]
+    fn wechat_waiting_copy_guides_user_to_open_mini_program() {
+        let target = CaptureTarget::WeChat(WeChatSyncTarget {
+            target_key: "wx:12".to_owned(),
+            account_id: Some("12".to_owned()),
+            account_name: "微信小号".to_owned(),
+            expected_gid: None,
+            expected_open_id: None,
+        });
+        let detail = waiting_login_detail(&target, capture_hint(CapturePlatform::Wx, true, true));
+
+        assert_eq!(
+            detail,
+            "微信·微信小号\n在微信里打开「QQ经典农场」小程序；获取 Code 和好友后自动同步"
         );
     }
 
@@ -1594,7 +1987,7 @@ mod tests {
     #[test]
     fn capture_arm_allows_pipelined_switch_while_previous_account_is_syncing() {
         let (sender, _receiver) = mpsc::channel(4);
-        let arm_a = CaptureArm::new(identity("1343475483", "账号一"));
+        let arm_a = CaptureArm::for_qq(identity("1343475483", "账号一"));
         let controller = ProxyController::new(ActiveProxyMode::CaptureCode {
             captured: sender,
             arm: Some(arm_a.clone()),
@@ -1606,7 +1999,7 @@ mod tests {
         assert!(!arm_a.is_active());
         assert!(controller.interception_mode().is_none());
 
-        let arm_b = CaptureArm::new(identity("3170105001", "账号二"));
+        let arm_b = CaptureArm::for_qq(identity("3170105001", "账号二"));
         controller.set_arm(Some(arm_b.clone())).unwrap();
         assert!(arm_b.is_active());
         assert!(controller.interception_mode().is_some());
@@ -1678,6 +2071,8 @@ mod tests {
             own_identity: Some(crate::friend_capture::CapturedLoginIdentity {
                 gid: " 1027000001 ".to_owned(),
                 open_id: "current-open-id".to_owned(),
+                nickname: String::new(),
+                avatar_url: String::new(),
             }),
             friend_gids: vec!["10001".to_owned()],
             friend_capture_warning: None,
@@ -1699,6 +2094,8 @@ mod tests {
                 own_identity: own_gid.map(|gid| crate::friend_capture::CapturedLoginIdentity {
                     gid,
                     open_id: String::new(),
+                    nickname: String::new(),
+                    avatar_url: String::new(),
                 }),
                 friend_gids: Vec::new(),
                 friend_capture_warning: None,
@@ -1714,6 +2111,7 @@ mod tests {
             account_id: "remote-account".to_owned(),
             account_name: "测试账号".to_owned(),
             nickname: "测试农夫".to_owned(),
+            platform: "qq".to_owned(),
             qq_number: "123456".to_owned(),
             gid: "old-gid".to_owned(),
             open_id: "old-open-id".to_owned(),
@@ -1726,6 +2124,8 @@ mod tests {
                 own_identity: Some(crate::friend_capture::CapturedLoginIdentity {
                     gid: "1027000001".to_owned(),
                     open_id: open_id.to_owned(),
+                    nickname: String::new(),
+                    avatar_url: String::new(),
                 }),
                 friend_gids: Vec::new(),
                 friend_capture_warning: None,
@@ -1761,5 +2161,41 @@ mod tests {
 
         assert!(core.begin_start().await.is_ok());
         assert!(core.begin_start().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn codes_can_coexist_for_qq_and_wechat_targets() {
+        let core = AppCore::new(std::env::temp_dir().join("qq-farm-wx-coexist-test"));
+        core.set_code("100001", Some("qq-code".to_owned())).await;
+        core.set_code("wx:12", Some("wx-code".to_owned())).await;
+
+        assert_eq!(core.captured_code(Some("100001")).await.unwrap(), "qq-code");
+        assert_eq!(core.captured_code(Some("wx:12")).await.unwrap(), "wx-code");
+        assert_eq!(core.captured_code(None).await.unwrap(), "wx-code");
+
+        core.set_code("wx:12", None).await;
+        assert!(core.captured_code(Some("wx:12")).await.is_err());
+        assert_eq!(core.captured_code(Some("100001")).await.unwrap(), "qq-code");
+    }
+
+    #[test]
+    fn should_check_auto_arm_skips_when_wechat_arm_is_active() {
+        let qq1 = identity("100001", "账号一");
+        let attempted = HashSet::new();
+        let dismissed = HashSet::new();
+        let wx_arm = CaptureArm::new(CaptureTarget::WeChat(WeChatSyncTarget {
+            target_key: "wx:12".to_owned(),
+            account_id: Some("12".to_owned()),
+            account_name: "微信账号".to_owned(),
+            expected_gid: None,
+            expected_open_id: None,
+        }));
+
+        assert!(!should_check_auto_arm(
+            &[qq1],
+            Some(&wx_arm),
+            &attempted,
+            &dismissed,
+        ));
     }
 }
