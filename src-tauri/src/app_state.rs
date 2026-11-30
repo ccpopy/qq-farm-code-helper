@@ -4,7 +4,7 @@ use crate::{
     protocol_capture::{CaptureSummary, ProtocolCaptureSession},
     proxy::{
         self, ActiveProxyMode, CaptureArm, CapturePlatform, CaptureTarget, ProxyController,
-        WeChatSyncTarget,
+        WeChatCaptureStage, WeChatSyncTarget,
     },
     qq_identity::{self, LocalQqIdentity},
     qq_login_history::QqLoginHistory,
@@ -196,15 +196,35 @@ impl AppCore {
                 .filter(|arm| arm.is_active())
                 .cloned()
         {
-            let platform = arm.target.platform();
+            let mut active_arm = arm;
+            if let CaptureTarget::WeChat(wx) = &active_arm.target {
+                let desired_stage =
+                    desired_wechat_stage(settings.auto_sync, settings.sync_official_friends);
+                if matches!(
+                    wx.stage,
+                    WeChatCaptureStage::FriendsFirst | WeChatCaptureStage::CodeOnly
+                ) && wx.stage != desired_stage
+                    && let Some(controller) = runtime.proxy_controller.clone()
+                {
+                    let mut next_wx = wx.clone();
+                    next_wx.stage = desired_stage;
+                    let next_arm = CaptureArm::new(CaptureTarget::WeChat(next_wx));
+                    active_arm.try_cancel();
+                    if controller.set_arm(Some(next_arm.clone())).is_ok() {
+                        runtime.current_arm = Some(next_arm.clone());
+                        active_arm = next_arm;
+                    }
+                }
+            }
+            let platform = active_arm.target.platform();
             let hint = capture_hint(platform, settings.auto_sync, settings.sync_official_friends);
             let status = StatusPayload::new(
                 "waiting_login",
                 "等待农场登录",
-                waiting_login_detail(&arm.target, hint),
+                waiting_login_detail(&active_arm.target, hint),
                 false,
             )
-            .with_target(arm.target.target_key(), platform);
+            .with_target(active_arm.target.target_key(), platform);
             emit_status(app, runtime, status);
         }
     }
@@ -385,11 +405,13 @@ impl AppCore {
             return Err("协议模式已开启，请先关闭协议模式".to_owned());
         }
         self.validate_sync_settings(&settings)?;
+        let stage = desired_wechat_stage(settings.auto_sync, settings.sync_official_friends);
         let target = CaptureTarget::WeChat(build_wechat_target(
             account_id,
             account_name,
             expected_gid,
             expected_open_id,
+            stage,
         ));
         if self.arm_target(&app, &target).await? {
             return Ok(());
@@ -779,6 +801,10 @@ impl AppCore {
                     proxy::CaptureEvent::Intercepted { arm } => {
                         core.handle_intercepted(&app, arm).await;
                     }
+                    proxy::CaptureEvent::WeChatFriendsCaptured { prev_arm, next_arm } => {
+                        core.handle_wechat_friends_captured(&app, prev_arm, next_arm)
+                            .await;
+                    }
                     proxy::CaptureEvent::Captured { arm, login } => {
                         let core_for_sync = core.clone();
                         let app_for_sync = app.clone();
@@ -810,8 +836,75 @@ impl AppCore {
         {
             runtime.current_arm = None;
         }
-        let status = StatusPayload::new("code_captured", "已获取 Code", "正在读取登录信息", false)
-            .with_target(target_key, platform);
+        let status = match &arm.target {
+            CaptureTarget::WeChat(wx) if wx.stage == WeChatCaptureStage::FriendsFirst => {
+                StatusPayload::new(
+                    "code_captured",
+                    "正在读取好友",
+                    "已连接微信农场，正在读取身份与官方好友",
+                    false,
+                )
+            }
+            _ => StatusPayload::new("code_captured", "已获取 Code", "正在读取登录信息", false),
+        }
+        .with_target(target_key, platform);
+        emit_status(app, &mut runtime, status);
+    }
+
+    async fn handle_wechat_friends_captured(
+        &self,
+        app: &AppHandle,
+        prev_arm: Arc<CaptureArm>,
+        next_arm: Arc<CaptureArm>,
+    ) {
+        let CaptureTarget::WeChat(wx) = &next_arm.target else {
+            return;
+        };
+        if let Some(reason) = early_wechat_identity_mismatch(wx) {
+            next_arm.try_cancel();
+            let mut runtime = self.runtime.lock().await;
+            if let Some(controller) = &runtime.proxy_controller {
+                controller.clear_arm_if(&next_arm);
+            }
+            if runtime.current_arm.as_ref().is_some_and(|current| {
+                Arc::ptr_eq(current, &prev_arm) || Arc::ptr_eq(current, &next_arm)
+            }) {
+                runtime.current_arm = None;
+            }
+            emit_status(
+                app,
+                &mut runtime,
+                StatusPayload::new("error", "操作失败", reason, false)
+                    .with_target(&wx.target_key, CapturePlatform::Wx),
+            );
+            return;
+        }
+
+        let mut runtime = self.runtime.lock().await;
+        if runtime.cancellation.is_none()
+            || runtime.protocol_session.is_some()
+            || !next_arm.is_active()
+        {
+            return;
+        }
+        let belongs_to_stage1 = runtime.current_arm.is_none()
+            || runtime.current_arm.as_ref().is_some_and(|current| {
+                Arc::ptr_eq(current, &prev_arm) || Arc::ptr_eq(current, &next_arm)
+            });
+        if !belongs_to_stage1 {
+            return;
+        }
+        runtime.current_arm = Some(next_arm.clone());
+        runtime.last_active_platform = CapturePlatform::Wx;
+        let hint = capture_hint(
+            CapturePlatform::Wx,
+            runtime.auto_sync,
+            runtime.sync_official_friends,
+        );
+        let detail = waiting_login_detail(&next_arm.target, hint);
+        let status =
+            StatusPayload::new("waiting_login", "已读取好友，等待获取 Code", detail, false)
+                .with_target(next_arm.target.target_key(), CapturePlatform::Wx);
         emit_status(app, &mut runtime, status);
     }
 
@@ -1705,14 +1798,41 @@ fn capture_hint(
         (CapturePlatform::Qq, true, true) => "在这个 QQ 里打开农场；获取 Code 和好友后自动同步",
         (CapturePlatform::Qq, true, false) => "在这个 QQ 里打开农场；获取 Code 后自动同步",
         (CapturePlatform::Qq, false, _) => "在这个 QQ 里打开农场；获取 Code",
-        (CapturePlatform::Wx, true, true) => {
-            "在微信里打开「QQ经典农场」小程序；获取 Code 和好友后自动同步"
+        (CapturePlatform::Wx, true, _) => {
+            "在微信打开「QQ经典农场」小程序；拦截未消费 Code 后自动同步"
         }
-        (CapturePlatform::Wx, true, false) => {
-            "在微信里打开「QQ经典农场」小程序；获取 Code 后自动同步"
-        }
-        (CapturePlatform::Wx, false, _) => "在微信里打开「QQ经典农场」小程序；获取 Code",
+        (CapturePlatform::Wx, false, _) => "在微信打开「QQ经典农场」小程序；获取未消费 Code",
     }
+}
+
+fn desired_wechat_stage(auto_sync: bool, sync_official_friends: bool) -> WeChatCaptureStage {
+    if auto_sync && sync_official_friends {
+        WeChatCaptureStage::FriendsFirst
+    } else {
+        WeChatCaptureStage::CodeOnly
+    }
+}
+
+fn early_wechat_identity_mismatch(wx: &WeChatSyncTarget) -> Option<String> {
+    wx.account_id.as_ref()?;
+    let own = wx.prefetched_identity.as_ref()?;
+    let captured_gid = own.gid.trim();
+    if !captured_gid.is_empty()
+        && let Some(expected_gid) = wx.expected_gid.as_deref().map(str::trim)
+        && !expected_gid.is_empty()
+        && expected_gid != captured_gid
+    {
+        return Some("服务器微信账号的 GID 与本次登录不符，已取消同步".to_owned());
+    }
+    let captured_open_id = own.open_id.trim();
+    if !captured_open_id.is_empty()
+        && let Some(expected_open_id) = wx.expected_open_id.as_deref().map(str::trim)
+        && !expected_open_id.is_empty()
+        && expected_open_id != captured_open_id
+    {
+        return Some("服务器微信账号的 OpenID 与本次登录不符，已取消同步".to_owned());
+    }
+    None
 }
 
 fn waiting_login_detail(target: &CaptureTarget, hint: &str) -> String {
@@ -1731,7 +1851,34 @@ fn waiting_login_detail(target: &CaptureTarget, hint: &str) -> String {
             } else {
                 format!("微信·{}", wx.account_name)
             };
-            format!("{name}\n{hint}")
+            match wx.stage {
+                WeChatCaptureStage::FriendsFirst => {
+                    format!("{name}\n第 1/2 步：在微信打开「QQ经典农场」小程序读取好友")
+                }
+                WeChatCaptureStage::CodeAfterFriends => {
+                    let own_gid = wx
+                        .prefetched_identity
+                        .as_ref()
+                        .map(|identity| identity.gid.as_str())
+                        .unwrap_or("");
+                    let friend_count =
+                        friend_gids_without_self(&wx.prefetched_friend_gids, own_gid).len();
+                    if friend_count > 0 {
+                        format!(
+                            "{name} · 已读取好友 GID {friend_count} 个\n第 2/2 步：若小程序未自动重连，请重新进入「QQ经典农场」获取未消费 Code"
+                        )
+                    } else if wx.prefetched_friend_warning.is_some() {
+                        format!(
+                            "{name} · 未读取到好友\n第 2/2 步：请重新进入「QQ经典农场」获取未消费 Code 完成登录"
+                        )
+                    } else {
+                        format!(
+                            "{name} · 好友 GID 0 个\n第 2/2 步：请重新进入「QQ经典农场」获取未消费 Code 完成登录"
+                        )
+                    }
+                }
+                WeChatCaptureStage::CodeOnly => format!("{name}\n{hint}"),
+            }
         }
     }
 }
@@ -1741,6 +1888,7 @@ fn build_wechat_target(
     account_name: Option<String>,
     expected_gid: Option<String>,
     expected_open_id: Option<String>,
+    stage: WeChatCaptureStage,
 ) -> WeChatSyncTarget {
     let trimmed_opt = |value: Option<String>| {
         value
@@ -1760,6 +1908,10 @@ fn build_wechat_target(
             .unwrap_or_default(),
         expected_gid: trimmed_opt(expected_gid),
         expected_open_id: trimmed_opt(expected_open_id),
+        stage,
+        prefetched_identity: None,
+        prefetched_friend_gids: Vec::new(),
+        prefetched_friend_warning: None,
     }
 }
 
@@ -1929,18 +2081,54 @@ mod tests {
 
     #[test]
     fn wechat_waiting_copy_guides_user_to_open_mini_program() {
-        let target = CaptureTarget::WeChat(WeChatSyncTarget {
+        let stage1 = CaptureTarget::WeChat(WeChatSyncTarget {
             target_key: "wx:12".to_owned(),
             account_id: Some("12".to_owned()),
             account_name: "微信小号".to_owned(),
             expected_gid: None,
             expected_open_id: None,
+            stage: WeChatCaptureStage::FriendsFirst,
+            prefetched_identity: None,
+            prefetched_friend_gids: Vec::new(),
+            prefetched_friend_warning: None,
         });
-        let detail = waiting_login_detail(&target, capture_hint(CapturePlatform::Wx, true, true));
-
         assert_eq!(
-            detail,
-            "微信·微信小号\n在微信里打开「QQ经典农场」小程序；获取 Code 和好友后自动同步"
+            waiting_login_detail(&stage1, capture_hint(CapturePlatform::Wx, true, true)),
+            "微信·微信小号\n第 1/2 步：在微信打开「QQ经典农场」小程序读取好友"
+        );
+
+        let CaptureTarget::WeChat(wx1) = &stage1 else {
+            unreachable!();
+        };
+        let stage2 = CaptureTarget::WeChat(wx1.to_code_after_friends(
+            Some(crate::friend_capture::CapturedLoginIdentity {
+                gid: "3001".to_owned(),
+                open_id: "wx-open-3001".to_owned(),
+                nickname: "微信农夫".to_owned(),
+                avatar_url: String::new(),
+            }),
+            vec!["3001".to_owned(), "4001".to_owned(), "4002".to_owned()],
+            None,
+        ));
+        assert_eq!(
+            waiting_login_detail(&stage2, capture_hint(CapturePlatform::Wx, true, true)),
+            "微信·微信小号 · 已读取好友 GID 2 个\n第 2/2 步：若小程序未自动重连，请重新进入「QQ经典农场」获取未消费 Code"
+        );
+
+        let code_only = CaptureTarget::WeChat(WeChatSyncTarget {
+            target_key: "wx:12".to_owned(),
+            account_id: Some("12".to_owned()),
+            account_name: "微信小号".to_owned(),
+            expected_gid: None,
+            expected_open_id: None,
+            stage: WeChatCaptureStage::CodeOnly,
+            prefetched_identity: None,
+            prefetched_friend_gids: Vec::new(),
+            prefetched_friend_warning: None,
+        });
+        assert_eq!(
+            waiting_login_detail(&code_only, capture_hint(CapturePlatform::Wx, true, false)),
+            "微信·微信小号\n在微信打开「QQ经典农场」小程序；拦截未消费 Code 后自动同步"
         );
     }
 
@@ -2189,6 +2377,10 @@ mod tests {
             account_name: "微信账号".to_owned(),
             expected_gid: None,
             expected_open_id: None,
+            stage: WeChatCaptureStage::CodeOnly,
+            prefetched_identity: None,
+            prefetched_friend_gids: Vec::new(),
+            prefetched_friend_warning: None,
         }));
 
         assert!(!should_check_auto_arm(

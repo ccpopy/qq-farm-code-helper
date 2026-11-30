@@ -42,7 +42,7 @@ Android 标签为 `android-vX.Y.Z`，与下述 Windows 桌面版本独立发布�
 
 ### 同步官方好友
 
-开启服务器设置中的“同步官方好友”后，Helper 会透明转发官方 WebSocket 登录，并从成功的 `FriendService.SyncAll`（QQ）或 `FriendService.GetAll`（微信）响应中提取、去重好友 GID。若客户端在规定时间内没有触发好友快照，Helper 会通过当前已认证的官方连接按对应平台补发一次请求；官方返回 0 位好友或超时时会明确降级，不会伪报成功。
+开启服务器设置中的“同步官方好友”后，Helper 会透明转发官方 WebSocket 登录，并从成功的 `FriendService.SyncAll`（QQ）或 `FriendService.GetAll`（微信）响应中提取、去重好友 GID。对于微信端，由于微信 `Code` 仅限单次使用，Helper 会自动完成“先透传读取身份与好友、再切换 `HTTP 451` 阻断捕获未消费新 `Code`”两步衔接（若小程序未自动重连，重新进入一次即可），并将自身 `GID` 写入服务器微信账号的 `uin`（格式 `GID <数字>`）；若客户端在规定时间内没有触发好友快照，Helper 会通过当前已认证的官方连接按对应平台补发一次请求。
 
 自身 GID 和 OpenID 来自同一次成功的 `UserService.PlayerLogin` 或旧版 `UserService.Login` 响应；仅保存在内存中用于账号卡片显示和排除自身 GID，不依赖远程账号回填。失败登录、场景登录或无效 GID 不会作为自身身份。
 

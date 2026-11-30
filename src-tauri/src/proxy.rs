@@ -59,6 +59,13 @@ impl CapturePlatform {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeChatCaptureStage {
+    CodeOnly,
+    FriendsFirst,
+    CodeAfterFriends,
+}
+
 #[derive(Debug, Clone)]
 pub struct WeChatSyncTarget {
     pub target_key: String,
@@ -66,6 +73,31 @@ pub struct WeChatSyncTarget {
     pub account_name: String,
     pub expected_gid: Option<String>,
     pub expected_open_id: Option<String>,
+    pub stage: WeChatCaptureStage,
+    pub prefetched_identity: Option<CapturedLoginIdentity>,
+    pub prefetched_friend_gids: Vec<String>,
+    pub prefetched_friend_warning: Option<String>,
+}
+
+impl WeChatSyncTarget {
+    pub fn to_code_after_friends(
+        &self,
+        own_identity: Option<CapturedLoginIdentity>,
+        friend_gids: Vec<String>,
+        warning: Option<String>,
+    ) -> Self {
+        Self {
+            target_key: self.target_key.clone(),
+            account_id: self.account_id.clone(),
+            account_name: self.account_name.clone(),
+            expected_gid: self.expected_gid.clone(),
+            expected_open_id: self.expected_open_id.clone(),
+            stage: WeChatCaptureStage::CodeAfterFriends,
+            prefetched_identity: own_identity,
+            prefetched_friend_gids: friend_gids,
+            prefetched_friend_warning: warning,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +240,38 @@ impl ProxyController {
         }
     }
 
+    pub fn promote_arm(&self, expected: &Arc<CaptureArm>, next_arm: Arc<CaptureArm>) -> bool {
+        let mut guard = self
+            .mode
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let ActiveProxyMode::CaptureCode { arm, .. } = &mut *guard
+            && arm
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, expected))
+        {
+            *arm = Some(next_arm);
+            return true;
+        }
+        false
+    }
+
+    pub fn clear_arm_if(&self, expected: &Arc<CaptureArm>) -> bool {
+        let mut guard = self
+            .mode
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let ActiveProxyMode::CaptureCode { arm, .. } = &mut *guard
+            && arm
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, expected))
+        {
+            *arm = None;
+            return true;
+        }
+        false
+    }
+
     pub fn set_capture_friend_gids(&self, enabled: bool) {
         let mut guard = self
             .mode
@@ -259,6 +323,11 @@ impl ProxyController {
 pub enum CaptureEvent {
     /// 已从登录请求中取得 Code，本次布防随即失效，好友读取可能仍在进行。
     Intercepted { arm: Arc<CaptureArm> },
+    /// 微信第 1 步已读取身份与好友并释放消费过的连接，第 2 步已就绪等待未消费的新 Code。
+    WeChatFriendsCaptured {
+        prev_arm: Arc<CaptureArm>,
+        next_arm: Arc<CaptureArm>,
+    },
     Captured {
         arm: Arc<CaptureArm>,
         login: CapturedLogin,
@@ -396,41 +465,121 @@ async fn intercept_target(
             };
             let code = login_request.code;
             let _ = captured.try_send(CaptureEvent::Intercepted { arm: arm.clone() });
-            if !capture_friend_gids {
-                let _ = captured.try_send(CaptureEvent::Captured {
-                    arm,
-                    login: CapturedLogin {
-                        code,
-                        own_identity: None,
-                        friend_gids: Vec::new(),
-                        friend_capture_warning: None,
-                    },
-                });
-                return write_blocked_response(&mut tls).await;
-            }
-
-            let (own_identity, friend_gids, friend_capture_warning) =
-                match friend_proxy::relay_target_websocket(
-                    tls,
-                    headers,
-                    upstream_tls,
-                    arm.target.platform(),
-                )
-                .await
+            match &arm.target {
+                CaptureTarget::WeChat(wx_target)
+                    if wx_target.stage == WeChatCaptureStage::CodeOnly =>
                 {
-                    Ok(outcome) => (outcome.own_identity, outcome.gids, outcome.warning),
-                    Err(error) => (None, Vec::new(), Some(error)),
-                };
-            let _ = captured.try_send(CaptureEvent::Captured {
-                arm,
-                login: CapturedLogin {
-                    code,
-                    own_identity,
-                    friend_gids,
-                    friend_capture_warning,
-                },
-            });
-            Ok(())
+                    let _ = captured.try_send(CaptureEvent::Captured {
+                        arm,
+                        login: CapturedLogin {
+                            code,
+                            own_identity: None,
+                            friend_gids: Vec::new(),
+                            friend_capture_warning: None,
+                        },
+                    });
+                    write_blocked_response(&mut tls).await
+                }
+                CaptureTarget::WeChat(wx_target)
+                    if wx_target.stage == WeChatCaptureStage::CodeAfterFriends =>
+                {
+                    let login = CapturedLogin {
+                        code,
+                        own_identity: wx_target.prefetched_identity.clone(),
+                        friend_gids: wx_target.prefetched_friend_gids.clone(),
+                        friend_capture_warning: wx_target.prefetched_friend_warning.clone(),
+                    };
+                    let _ = captured.try_send(CaptureEvent::Captured { arm, login });
+                    write_blocked_response(&mut tls).await
+                }
+                CaptureTarget::WeChat(wx_target) => {
+                    // WeChat Codes are single-use: Stage 1 reads identity & friends, then atomically arms Stage 2 before closing Stage 1's WebSocket.
+                    let promote_stage2 =
+                        |result: &Result<friend_proxy::FriendCaptureOutcome, String>| {
+                            let (own_identity, gids, warning) = match result {
+                                Ok(outcome) => (
+                                    outcome.own_identity.clone(),
+                                    outcome.gids.clone(),
+                                    outcome.warning.clone(),
+                                ),
+                                Err(error) => (None, Vec::new(), Some(error.clone())),
+                            };
+                            let next_arm = CaptureArm::new(CaptureTarget::WeChat(
+                                wx_target.to_code_after_friends(own_identity, gids, warning),
+                            ));
+                            if controller.promote_arm(&arm, next_arm.clone()) {
+                                let _ = captured.try_send(CaptureEvent::WeChatFriendsCaptured {
+                                    prev_arm: arm.clone(),
+                                    next_arm,
+                                });
+                            }
+                        };
+                    #[cfg(test)]
+                    if let Some((addr, test_tls)) = &controller.upstream_override {
+                        match open_test_upstream(tls, headers, *addr, test_tls.clone()).await {
+                            Ok((tls_client, upstream)) => {
+                                let _ = friend_proxy::relay_opened_websocket_with_hook(
+                                    tls_client,
+                                    upstream,
+                                    CapturePlatform::Wx,
+                                    promote_stage2,
+                                )
+                                .await;
+                            }
+                            Err(error) => {
+                                promote_stage2(&Err(error));
+                            }
+                        }
+                        return Ok(());
+                    }
+                    let _ = friend_proxy::relay_target_websocket_with_hook(
+                        tls,
+                        headers,
+                        upstream_tls,
+                        CapturePlatform::Wx,
+                        promote_stage2,
+                    )
+                    .await;
+                    Ok(())
+                }
+                CaptureTarget::Qq(_) => {
+                    if !capture_friend_gids {
+                        let _ = captured.try_send(CaptureEvent::Captured {
+                            arm,
+                            login: CapturedLogin {
+                                code,
+                                own_identity: None,
+                                friend_gids: Vec::new(),
+                                friend_capture_warning: None,
+                            },
+                        });
+                        return write_blocked_response(&mut tls).await;
+                    }
+
+                    let (own_identity, friend_gids, friend_capture_warning) =
+                        match friend_proxy::relay_target_websocket(
+                            tls,
+                            headers,
+                            upstream_tls,
+                            CapturePlatform::Qq,
+                        )
+                        .await
+                        {
+                            Ok(outcome) => (outcome.own_identity, outcome.gids, outcome.warning),
+                            Err(error) => (None, Vec::new(), Some(error)),
+                        };
+                    let _ = captured.try_send(CaptureEvent::Captured {
+                        arm,
+                        login: CapturedLogin {
+                            code,
+                            own_identity,
+                            friend_gids,
+                            friend_capture_warning,
+                        },
+                    });
+                    Ok(())
+                }
+            }
         }
         ActiveProxyMode::ProtocolCapture { session } => {
             #[cfg(test)]
@@ -1289,6 +1438,10 @@ mod tests {
             account_name: "微信小号".to_owned(),
             expected_gid: None,
             expected_open_id: None,
+            stage: WeChatCaptureStage::CodeOnly,
+            prefetched_identity: None,
+            prefetched_friend_gids: Vec::new(),
+            prefetched_friend_warning: None,
         }));
         controller.set_arm(Some(wx_arm.clone())).unwrap();
         let qq_ignored_code = "syntheticqqignore0123456789abcdef";
@@ -1332,6 +1485,331 @@ mod tests {
         assert_eq!(got_wx.target.platform(), CapturePlatform::Wx);
         assert_eq!(login_wx.code, wx_code);
         assert!(wx_arm.is_claimed());
+
+        cancellation.cancel();
+        proxy_task.await.unwrap();
+        upstream_cancel.cancel();
+        upstream_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wechat_code_only_blocks_immediately_with_451_even_when_friend_flag_set() {
+        let material = generate_tls_material().unwrap();
+        let listener = bind(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancellation = CancellationToken::new();
+        let (sender, mut receiver) = mpsc::channel(4);
+        let arm = CaptureArm::new(CaptureTarget::WeChat(WeChatSyncTarget {
+            target_key: "wx:12".to_owned(),
+            account_id: Some("12".to_owned()),
+            account_name: "微信小号".to_owned(),
+            expected_gid: None,
+            expected_open_id: None,
+            stage: WeChatCaptureStage::CodeOnly,
+            prefetched_identity: None,
+            prefetched_friend_gids: Vec::new(),
+            prefetched_friend_warning: None,
+        }));
+        let controller = ProxyController::new(ActiveProxyMode::CaptureCode {
+            captured: sender,
+            arm: Some(arm.clone()),
+            capture_friend_gids: true,
+            diagnostics_path: None,
+        });
+        let task = tokio::spawn(run(
+            listener,
+            material.server_config,
+            cancellation.clone(),
+            controller,
+        ));
+
+        let wx_code = "syntheticwxonly_0123456789abcdef01";
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).unwrap())
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!(
+                "https://{TARGET_HOST}/prod/ws?platform=wx&code={wx_code}"
+            ))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status().as_u16(), 451);
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            CaptureEvent::Intercepted { .. }
+        ));
+        let CaptureEvent::Captured { login, .. } = receiver.recv().await.unwrap() else {
+            panic!("expected captured login");
+        };
+        assert_eq!(login.code, wx_code);
+        assert!(login.friend_gids.is_empty());
+        assert!(arm.is_claimed());
+
+        cancellation.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wechat_two_stage_captures_friends_then_blocks_fresh_code() {
+        use prost::Message;
+
+        #[derive(Clone, PartialEq, Message)]
+        struct TestMeta {
+            #[prost(string, tag = "1")]
+            service_name: String,
+            #[prost(string, tag = "2")]
+            method_name: String,
+            #[prost(int32, tag = "3")]
+            message_type: i32,
+            #[prost(int64, tag = "4")]
+            client_seq: i64,
+            #[prost(int64, tag = "5")]
+            server_seq: i64,
+            #[prost(int64, tag = "6")]
+            error_code: i64,
+        }
+
+        #[derive(Clone, PartialEq, Message)]
+        struct TestEnvelope {
+            #[prost(message, optional, tag = "1")]
+            meta: Option<TestMeta>,
+            #[prost(bytes = "vec", tag = "2")]
+            body: Vec<u8>,
+        }
+
+        #[derive(Clone, PartialEq, Message)]
+        struct TestBasicInfo {
+            #[prost(int64, tag = "1")]
+            gid: i64,
+            #[prost(string, tag = "2")]
+            name: String,
+            #[prost(string, tag = "6")]
+            open_id: String,
+            #[prost(string, tag = "7")]
+            avatar_url: String,
+        }
+
+        #[derive(Clone, PartialEq, Message)]
+        struct TestLoginReply {
+            #[prost(message, optional, tag = "1")]
+            basic: Option<TestBasicInfo>,
+        }
+
+        #[derive(Clone, PartialEq, Message)]
+        struct TestFriend {
+            #[prost(int64, tag = "1")]
+            gid: i64,
+        }
+
+        #[derive(Clone, PartialEq, Message)]
+        struct TestFriendReply {
+            #[prost(message, repeated, tag = "1")]
+            game_friends: Vec<TestFriend>,
+        }
+
+        fn binary_frame(payload: &[u8]) -> Vec<u8> {
+            let mut frame = vec![0x82];
+            if payload.len() <= 125 {
+                frame.push(payload.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(payload);
+            frame
+        }
+
+        let login_frame = binary_frame(
+            &TestEnvelope {
+                meta: Some(TestMeta {
+                    service_name: "gamepb.userpb.UserService".to_owned(),
+                    method_name: "PlayerLogin".to_owned(),
+                    message_type: 2,
+                    client_seq: 1,
+                    server_seq: 1,
+                    error_code: 0,
+                }),
+                body: TestLoginReply {
+                    basic: Some(TestBasicInfo {
+                        gid: 3001,
+                        name: "测试微信农夫".to_owned(),
+                        open_id: "wx-open-3001".to_owned(),
+                        avatar_url: "https://example.com/wx.png".to_owned(),
+                    }),
+                }
+                .encode_to_vec(),
+            }
+            .encode_to_vec(),
+        );
+        let friends_frame = binary_frame(
+            &TestEnvelope {
+                meta: Some(TestMeta {
+                    service_name: "gamepb.friendpb.FriendService".to_owned(),
+                    method_name: "GetAll".to_owned(),
+                    message_type: 2,
+                    client_seq: 2,
+                    server_seq: 2,
+                    error_code: 0,
+                }),
+                body: TestFriendReply {
+                    game_friends: vec![
+                        TestFriend { gid: 3001 },
+                        TestFriend { gid: 4001 },
+                        TestFriend { gid: 4002 },
+                    ],
+                }
+                .encode_to_vec(),
+            }
+            .encode_to_vec(),
+        );
+
+        let proxy_material = generate_tls_material().unwrap();
+        let upstream_material = generate_tls_material().unwrap();
+        let proxy_client_tls = test_client_config(&proxy_material.ca_der);
+        let upstream_client_tls = test_client_config(&upstream_material.ca_der);
+
+        let stage1_code = "syntheticwxstage1_0123456789abcdef";
+        let stage2_code = "syntheticwxstage2_0123456789abcdef";
+
+        let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_acceptor = TlsAcceptor::from(upstream_material.server_config);
+        let upstream_cancel = CancellationToken::new();
+        let upstream_task_cancel = upstream_cancel.clone();
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = upstream_task_cancel.cancelled() => break,
+                    accepted = upstream_listener.accept() => {
+                        let Ok((socket, _)) = accepted else {
+                            break;
+                        };
+                        let acceptor = upstream_acceptor.clone();
+                        let login_frame = login_frame.clone();
+                        let friends_frame = friends_frame.clone();
+                        tokio::spawn(async move {
+                            let mut tls = acceptor.accept(socket).await.unwrap();
+                            let headers = read_headers(&mut tls).await.unwrap();
+                            let req_text = String::from_utf8_lossy(&headers).into_owned();
+                            assert!(!req_text.contains(stage2_code), "Stage 2 fresh code must NEVER be forwarded upstream");
+                            tls.write_all(
+                                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: test\r\n\r\n",
+                            )
+                            .await
+                            .unwrap();
+                            if req_text.contains(stage1_code) {
+                                tls.write_all(&login_frame).await.unwrap();
+                                tls.write_all(&friends_frame).await.unwrap();
+                            }
+                            let _ = tls.flush().await;
+                            let mut drain = [0_u8; 32];
+                            let _ = timeout(Duration::from_millis(500), tls.read(&mut drain)).await;
+                            let _ = tls.shutdown().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let listener = bind(0).await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let cancellation = CancellationToken::new();
+        let (sender, mut receiver) = mpsc::channel(8);
+        let stage1_arm = CaptureArm::new(CaptureTarget::WeChat(WeChatSyncTarget {
+            target_key: "wx:12".to_owned(),
+            account_id: Some("12".to_owned()),
+            account_name: "微信小号".to_owned(),
+            expected_gid: None,
+            expected_open_id: None,
+            stage: WeChatCaptureStage::FriendsFirst,
+            prefetched_identity: None,
+            prefetched_friend_gids: Vec::new(),
+            prefetched_friend_warning: None,
+        }));
+        let controller = ProxyController::new_with_test_upstream(
+            ActiveProxyMode::CaptureCode {
+                captured: sender,
+                arm: Some(stage1_arm.clone()),
+                capture_friend_gids: true,
+                diagnostics_path: None,
+            },
+            upstream_addr,
+            upstream_client_tls,
+        );
+        let proxy_task = tokio::spawn(run(
+            listener,
+            proxy_material.server_config,
+            cancellation.clone(),
+            controller,
+        ));
+
+        // 第 1 步：透传读取身份与好友，期间释放连接并自动切入第 2 步布防。
+        let mut stage1_tls = connect_via_proxy(proxy_port, proxy_client_tls.clone()).await;
+        let stage1_req = format!(
+            "GET /prod/ws?platform=wx&code={stage1_code} HTTP/1.1\r\nHost: {TARGET_HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        stage1_tls.write_all(stage1_req.as_bytes()).await.unwrap();
+        let stage1_resp = read_headers(&mut stage1_tls).await.unwrap();
+        assert!(std::str::from_utf8(&stage1_resp).unwrap().contains("101"));
+
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            CaptureEvent::Intercepted { .. }
+        ));
+        let CaptureEvent::WeChatFriendsCaptured { prev_arm, next_arm } =
+            receiver.recv().await.unwrap()
+        else {
+            panic!("expected WeChatFriendsCaptured after Stage 1");
+        };
+        assert!(Arc::ptr_eq(&prev_arm, &stage1_arm));
+        assert!(next_arm.is_active());
+        drop(stage1_tls);
+
+        // 重放第 1 步已消费的旧 Code 时，应透明转发，不消耗第 2 步布防。
+        let mut replay_tls = connect_via_proxy(proxy_port, proxy_client_tls.clone()).await;
+        replay_tls.write_all(stage1_req.as_bytes()).await.unwrap();
+        let replay_resp = read_headers(&mut replay_tls).await.unwrap();
+        assert!(std::str::from_utf8(&replay_resp).unwrap().contains("101"));
+        let _ = replay_tls.shutdown().await;
+        assert!(next_arm.is_active());
+        assert!(receiver.try_recv().is_err());
+
+        // 第 2 步：全新 Code 到来时立即 451 阻断（不消费），并合并第 1 步的好友与身份上报。
+        let mut stage2_tls = connect_via_proxy(proxy_port, proxy_client_tls).await;
+        let stage2_req = format!(
+            "GET /prod/ws?platform=wx&code={stage2_code} HTTP/1.1\r\nHost: {TARGET_HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        stage2_tls.write_all(stage2_req.as_bytes()).await.unwrap();
+        let stage2_resp = read_headers(&mut stage2_tls).await.unwrap();
+        assert!(
+            std::str::from_utf8(&stage2_resp)
+                .unwrap()
+                .starts_with("HTTP/1.1 451")
+        );
+        let _ = stage2_tls.shutdown().await;
+
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            CaptureEvent::Intercepted { .. }
+        ));
+        let CaptureEvent::Captured {
+            arm: got_arm,
+            login,
+        } = receiver.recv().await.unwrap()
+        else {
+            panic!("expected final Captured login for Stage 2");
+        };
+        assert!(Arc::ptr_eq(&got_arm, &next_arm));
+        assert_eq!(login.code, stage2_code);
+        let own = login.own_identity.unwrap();
+        assert_eq!(own.gid, "3001");
+        assert_eq!(own.open_id, "wx-open-3001");
+        assert_eq!(own.nickname, "测试微信农夫");
+        assert_eq!(login.friend_gids, vec!["3001", "4001", "4002"]);
 
         cancellation.cancel();
         proxy_task.await.unwrap();

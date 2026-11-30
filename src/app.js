@@ -401,7 +401,7 @@ function applyPlatformCopy() {
   elements.wechatBar.classList.toggle('hidden', !isWx)
   elements.wechatNewForm.classList.toggle('hidden', !isWx)
   elements.accountsNote.textContent = isWx
-    ? '选择服务器已有微信账号，或填写备注新增后点“新增并同步”。点击目标后再在微信打开「QQ经典农场」小程序；捕获后将核对 GID 与 OpenID，可随时切换 QQ 或微信账号。'
+    ? '选择服务器已有微信账号，或填写备注新增后点“新增并同步”。开启「同步官方好友」时会自动分两步：第 1 步读取好友并绑定账号 GID，第 2 步自动拦截未消费的新 Code 同步上线（若小程序未自动重连，重新进入一次即可）；关闭开关则直接拦截未消费 Code。'
     : (manual
       ? '请先关掉 Surge 的系统代理（菜单栏 Surge 图标取消 Set as System Proxy）。填写当前 QQ 号后再进农场；捕获后会请你确认账号。'
       : '启动代理后将持续复用同一网络会话：单账号切号自动准备同步，多账号可随时一键切换，完成后点“停止并恢复网络”结束。')
@@ -804,26 +804,32 @@ function liveAccountState(targetKey) {
     }
   }
   if (currentSession.active && !currentSession.protocolMode && currentSession.armedQq === targetKey) {
+    const isWeChatStage2 = isWx && currentPhase === 'waiting_login' && currentSession.detail.includes('第 2/2 步')
     const detail = currentPhase === 'waiting_login'
       ? (detailLines(currentSession.detail).slice(1).join(' · ') || openPrompt)
       : (elements.autoSync.checked ? `${openPrompt}；获取后自动同步` : `${openPrompt}；获取 Code`)
     return {
       state: 'waiting',
-      label: '等待打开农场',
+      label: isWeChatStage2 ? '等待重连取 Code' : '等待打开农场',
       detail,
       phase: 'waiting_login',
+      stepIndex: isWeChatStage2 ? 1 : 0,
     }
   }
   const syncing = accountSyncStates.get(targetKey)
   if (syncing) {
+    const readingWeChatFriends = isWx && syncing.phase === 'code_captured' && syncing.detail.includes('读取身份与官方好友')
     const label = syncing.phase === 'syncing'
       ? '正在同步'
-      : (syncing.phase === 'awaiting_confirm' ? '待确认同步' : '已获取 Code')
+      : (syncing.phase === 'awaiting_confirm'
+        ? '待确认同步'
+        : (readingWeChatFriends ? '正在读取好友' : '已获取 Code'))
     return {
       state: 'working',
       label,
       detail: detailLines(syncing.detail).join(' · '),
       phase: syncing.phase,
+      stepIndex: readingWeChatFriends ? 0 : plotStepIndex(syncing.phase),
     }
   }
   return null
@@ -1002,7 +1008,7 @@ function buildPlotRow(row) {
 
   item.append(avatar, who, state, actions)
 
-  const active = live?.phase ? plotStepIndex(live.phase) : -1
+  const active = live ? (live.stepIndex ?? plotStepIndex(live.phase)) : -1
   if (active >= 0) {
     const steps = document.createElement('ol')
     steps.className = 'plot-steps'
@@ -1113,14 +1119,16 @@ function renderSessionTally() {
 }
 
 function showStatusToast(status) {
-  const config = {
-    awaiting_confirm: { type: 'warning', duration: 12000 },
-    completed: { type: 'success', duration: 6000 },
-    stopped: { type: 'info', duration: 4200 },
-    protocol_listening: { type: 'success', duration: 8000 },
-    identity_changed: { type: 'warning', duration: 9000 },
-    error: { type: 'error', duration: 10000 },
-  }[status.phase]
+  const config = status.phase === 'waiting_login' && String(status.title || '').includes('已读取好友')
+    ? { type: 'info', duration: 8000 }
+    : {
+      awaiting_confirm: { type: 'warning', duration: 12000 },
+      completed: { type: 'success', duration: 6000 },
+      stopped: { type: 'info', duration: 4200 },
+      protocol_listening: { type: 'success', duration: 8000 },
+      identity_changed: { type: 'warning', duration: 9000 },
+      error: { type: 'error', duration: 10000 },
+    }[status.phase]
   if (!config)
     return
   const suffix = status.target_qq ? `-${status.target_qq}` : ''
@@ -1151,7 +1159,16 @@ function sessionCopy(status) {
   if (armedQq) {
     const armedPlatform = status.armed_platform || targetPlatformForKey(armedQq)
     const who = describeTarget(armedQq, armedPlatform)
-    const prompt = armedPlatform === 'wx' ? '在微信打开「QQ经典农场」小程序' : '在这个 QQ 里打开农场'
+    let prompt = '在这个 QQ 里打开农场'
+    if (armedPlatform === 'wx') {
+      const detail = String(status.detail || '')
+      if (detail.includes('第 2/2 步'))
+        prompt = '已读取好友，等待小程序重连或重新进入获取 Code'
+      else if (detail.includes('第 1/2 步'))
+        prompt = '在微信打开「QQ经典农场」小程序读取好友'
+      else
+        prompt = '在微信打开「QQ经典农场」小程序获取 Code'
+    }
     return {
       title: `代理运行中 · 端口 ${port}`,
       detail: `${who} · ${prompt}`,

@@ -43,8 +43,30 @@ pub(crate) async fn relay_target_websocket<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (client, upstream) = open_target_websocket(client, request_headers, upstream_tls).await?;
-    relay_websocket(client, upstream, platform).await
+    relay_target_websocket_with_hook(client, request_headers, upstream_tls, platform, |_| {}).await
+}
+
+pub(crate) async fn relay_target_websocket_with_hook<S, F>(
+    client: S,
+    request_headers: Vec<u8>,
+    upstream_tls: Arc<ClientConfig>,
+    platform: CapturePlatform,
+    before_close: F,
+) -> Result<FriendCaptureOutcome, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&Result<FriendCaptureOutcome, String>),
+{
+    let (client, upstream) =
+        match open_target_websocket(client, request_headers, upstream_tls).await {
+            Ok(streams) => streams,
+            Err(error) => {
+                let result = Err(error);
+                before_close(&result);
+                return result;
+            }
+        };
+    relay_opened_websocket_with_hook(client, upstream, platform, before_close).await
 }
 
 pub(crate) async fn open_target_websocket<S>(
@@ -136,14 +158,16 @@ async fn connect_target_tls(
     .map_err(|error| format!("验证 QQ 农场网关 TLS 失败: {error}"))
 }
 
-async fn relay_websocket<C, U>(
+pub(crate) async fn relay_opened_websocket_with_hook<C, U, F>(
     client: C,
     upstream: U,
     platform: CapturePlatform,
+    before_close: F,
 ) -> Result<FriendCaptureOutcome, String>
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&Result<FriendCaptureOutcome, String>),
 {
     let platform_label = platform.label();
     let snapshot_method = match platform {
@@ -167,106 +191,116 @@ where
     );
     tokio::pin!(client_to_server, server_to_client);
 
-    let passive_wait = sleep(PASSIVE_CAPTURE_WAIT);
-    tokio::pin!(passive_wait);
-    let mut fallback_gids = Vec::new();
-    let mut fallback_seen = HashSet::new();
-    loop {
-        tokio::select! {
-            result = &mut client_to_server => {
-                return transport_ended("客户端到官方网关", result, fallback_gids, own_identity.get().cloned());
-            }
-            result = &mut server_to_client => {
-                return transport_ended("官方网关到客户端", result, fallback_gids, own_identity.get().cloned());
-            }
-            reply = reply_receiver.recv() => {
-                let Some(reply) = reply else {
-                    return Err("官方好友响应捕获通道已关闭".to_owned());
-                };
-                if matches!(reply.kind, FriendReplyKind::SyncAll | FriendReplyKind::GetAll)
-                    && !reply.gids.is_empty()
-                {
-                    return Ok(capture_outcome(&own_identity, reply.gids, None));
+    // Keep split streams alive until after `before_close` runs so callers can arm the next stage before the socket closes.
+    let outcome = 'relay: {
+        let passive_wait = sleep(PASSIVE_CAPTURE_WAIT);
+        tokio::pin!(passive_wait);
+        let mut fallback_gids = Vec::new();
+        let mut fallback_seen = HashSet::new();
+        loop {
+            tokio::select! {
+                result = &mut client_to_server => {
+                    break 'relay transport_ended("客户端到官方网关", result, fallback_gids, own_identity.get().cloned());
                 }
-                merge_gids(&mut fallback_gids, &mut fallback_seen, &reply.gids);
-            }
-            _ = &mut passive_wait => break,
-        }
-    }
-
-    if !fallback_gids.is_empty() {
-        return Ok(capture_outcome(
-            &own_identity,
-            fallback_gids,
-            Some(format!(
-                "{platform_label} 客户端未返回 {snapshot_method}，已采用官方 GetGameFriends 响应中的 GID"
-            )),
-        ));
-    }
-
-    let server_seq = latest_server_seq.load(Ordering::Relaxed);
-    let (active_client_seq, active_frame) =
-        build_active_friend_request_frame(platform, server_seq)?;
-    injection_sender
-        .send(active_frame)
-        .await
-        .map_err(|_| format!("{platform_label} 官方连接已结束，无法主动发起 {snapshot_method}"))?;
-
-    let active_wait = sleep(ACTIVE_CAPTURE_WAIT);
-    tokio::pin!(active_wait);
-    loop {
-        tokio::select! {
-            result = &mut client_to_server => {
-                return transport_ended("客户端到官方网关", result, fallback_gids, own_identity.get().cloned());
-            }
-            result = &mut server_to_client => {
-                return transport_ended("官方网关到客户端", result, fallback_gids, own_identity.get().cloned());
-            }
-            reply = reply_receiver.recv() => {
-                let Some(reply) = reply else {
-                    return Err("官方好友响应捕获通道已关闭".to_owned());
-                };
-                if matches!(reply.kind, FriendReplyKind::SyncAll | FriendReplyKind::GetAll) {
-                    if !reply.gids.is_empty() {
-                        let warning = (reply.client_seq == active_client_seq).then(|| {
-                            format!(
-                                "{platform_label} 客户端未主动触发 {snapshot_method}，已由 Helper 通过当前官方会话发起"
-                            )
-                        });
-                        return Ok(capture_outcome(&own_identity, reply.gids, warning));
+                result = &mut server_to_client => {
+                    break 'relay transport_ended("官方网关到客户端", result, fallback_gids, own_identity.get().cloned());
+                }
+                reply = reply_receiver.recv() => {
+                    let Some(reply) = reply else {
+                        break 'relay Err("官方好友响应捕获通道已关闭".to_owned());
+                    };
+                    if matches!(reply.kind, FriendReplyKind::SyncAll | FriendReplyKind::GetAll)
+                        && !reply.gids.is_empty()
+                    {
+                        break 'relay Ok(capture_outcome(&own_identity, reply.gids, None));
                     }
-                    if reply.client_seq == active_client_seq {
-                        return Ok(capture_outcome(
+                    merge_gids(&mut fallback_gids, &mut fallback_seen, &reply.gids);
+                }
+                _ = &mut passive_wait => break,
+            }
+        }
+
+        if !fallback_gids.is_empty() {
+            break 'relay Ok(capture_outcome(
+                &own_identity,
+                fallback_gids,
+                Some(format!(
+                    "{platform_label} 客户端未返回 {snapshot_method}，已采用官方 GetGameFriends 响应中的 GID"
+                )),
+            ));
+        }
+
+        let server_seq = latest_server_seq.load(Ordering::Relaxed);
+        let (active_client_seq, active_frame) =
+            match build_active_friend_request_frame(platform, server_seq) {
+                Ok(frame) => frame,
+                Err(error) => break 'relay Err(error),
+            };
+        if injection_sender.send(active_frame).await.is_err() {
+            break 'relay Err(format!(
+                "{platform_label} 官方连接已结束，无法主动发起 {snapshot_method}"
+            ));
+        }
+
+        let active_wait = sleep(ACTIVE_CAPTURE_WAIT);
+        tokio::pin!(active_wait);
+        loop {
+            tokio::select! {
+                result = &mut client_to_server => {
+                    break 'relay transport_ended("客户端到官方网关", result, fallback_gids, own_identity.get().cloned());
+                }
+                result = &mut server_to_client => {
+                    break 'relay transport_ended("官方网关到客户端", result, fallback_gids, own_identity.get().cloned());
+                }
+                reply = reply_receiver.recv() => {
+                    let Some(reply) = reply else {
+                        break 'relay Err("官方好友响应捕获通道已关闭".to_owned());
+                    };
+                    if matches!(reply.kind, FriendReplyKind::SyncAll | FriendReplyKind::GetAll) {
+                        if !reply.gids.is_empty() {
+                            let warning = (reply.client_seq == active_client_seq).then(|| {
+                                format!(
+                                    "{platform_label} 客户端未主动触发 {snapshot_method}，已由 Helper 通过当前官方会话发起"
+                                )
+                            });
+                            break 'relay Ok(capture_outcome(&own_identity, reply.gids, warning));
+                        }
+                        if reply.client_seq == active_client_seq {
+                            break 'relay Ok(capture_outcome(
+                                &own_identity,
+                                Vec::new(),
+                                Some(format!(
+                                    "{platform_label} 客户端未主动触发 {snapshot_method}；Helper 主动请求成功，但官方返回 0 位好友"
+                                )),
+                            ));
+                        }
+                    }
+                    merge_gids(&mut fallback_gids, &mut fallback_seen, &reply.gids);
+                }
+                _ = &mut active_wait => {
+                    if fallback_gids.is_empty() {
+                        break 'relay Ok(capture_outcome(
                             &own_identity,
                             Vec::new(),
                             Some(format!(
-                                "{platform_label} 客户端未主动触发 {snapshot_method}；Helper 主动请求成功，但官方返回 0 位好友"
+                                "{platform_label} 客户端未主动触发 {snapshot_method}，Helper 主动请求后仍未收到可识别的官方好友响应"
                             )),
                         ));
                     }
-                }
-                merge_gids(&mut fallback_gids, &mut fallback_seen, &reply.gids);
-            }
-            _ = &mut active_wait => {
-                if fallback_gids.is_empty() {
-                    return Ok(capture_outcome(
+                    break 'relay Ok(capture_outcome(
                         &own_identity,
-                        Vec::new(),
+                        fallback_gids,
                         Some(format!(
-                            "{platform_label} 客户端未主动触发 {snapshot_method}，Helper 主动请求后仍未收到可识别的官方好友响应"
+                            "主动 {snapshot_method} 未返回好友，已采用官方 GetGameFriends 响应中的 GID"
                         )),
                     ));
                 }
-                return Ok(capture_outcome(
-                    &own_identity,
-                    fallback_gids,
-                    Some(format!(
-                        "主动 {snapshot_method} 未返回好友，已采用官方 GetGameFriends 响应中的 GID"
-                    )),
-                ));
             }
         }
-    }
+    };
+
+    before_close(&outcome);
+    outcome
 }
 
 fn capture_outcome(

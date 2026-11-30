@@ -30,6 +30,8 @@ struct WeChatAccountPayload<'a> {
     #[serde(rename = "loginType")]
     login_type: &'static str,
     #[serde(skip_serializing_if = "str::is_empty")]
+    uin: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
     nick: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     avatar: &'a str,
@@ -353,6 +355,9 @@ impl ServerClient {
             &new_account_name
         };
 
+        let wechat_uin = captured_gid
+            .map(|gid| format!("GID {gid}"))
+            .unwrap_or_default();
         let endpoint = endpoint(server_url, "/api/accounts")?;
         let payload = WeChatAccountPayload {
             id: existing.as_ref().map(|account| account.id.as_str()),
@@ -360,6 +365,7 @@ impl ServerClient {
             code,
             platform: "wx",
             login_type: "manual",
+            uin: &wechat_uin,
             nick: captured_nickname.unwrap_or(""),
             avatar: captured_avatar_url.unwrap_or(""),
         };
@@ -637,6 +643,34 @@ fn normalized_optional(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|text| !text.is_empty())
 }
 
+fn extract_wechat_gid(account: &Value) -> String {
+    let explicit = first_value(account, &["gid"]);
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    if normalized_account_platform(account) != "wx" {
+        return String::new();
+    }
+    parse_gid_from_uin(&first_value(account, &["uin"])).unwrap_or_default()
+}
+
+fn parse_gid_from_uin(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let candidate = if trimmed
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("gid"))
+    {
+        trimmed[3..].trim_start_matches([':', ' ']).trim()
+    } else {
+        trimmed
+    };
+    (!candidate.is_empty()
+        && candidate.len() <= 19
+        && candidate.bytes().all(|byte| byte.is_ascii_digit())
+        && candidate.bytes().any(|byte| byte != b'0'))
+    .then(|| candidate.to_owned())
+}
+
 fn validate_existing_wechat_account(
     account_list: &[Value],
     account_id: &str,
@@ -662,7 +696,7 @@ fn validate_existing_wechat_account(
         ));
     }
 
-    let server_gid = first_value(account, &["gid"]);
+    let server_gid = extract_wechat_gid(account);
     let remote_gid = if server_gid.is_empty() {
         normalized_optional(expected_gid).unwrap_or("")
     } else {
@@ -720,7 +754,7 @@ fn find_matching_wechat_account(
             if id.is_empty() {
                 return None;
             }
-            let remote_gid = first_value(account, &["gid"]);
+            let remote_gid = extract_wechat_gid(account);
             let remote_open_id = first_value(account, &["openId", "open_id"]);
             if let Some(gid) = captured_gid
                 && !remote_gid.is_empty()
@@ -833,13 +867,18 @@ fn account_profile_from_value(account: &Value) -> Option<AccountProfile> {
     } else {
         avatar
     };
+    let gid = if platform == "wx" {
+        extract_wechat_gid(account)
+    } else {
+        first_value(account, &["gid"])
+    };
     Some(AccountProfile {
         account_id,
         account_name: first_value(account, &["name"]),
         nickname: first_value(account, &["nick", "nickname"]),
         platform,
         qq_number,
-        gid: first_value(account, &["gid"]),
+        gid,
         open_id: first_value(account, &["openId", "open_id"]),
         avatar_url,
         running: account
@@ -1341,8 +1380,8 @@ mod tests {
         assert!(post.contains("\"name\":\"微信小号原名\""));
         assert!(post.contains("\"platform\":\"wx\""));
         assert!(post.contains("\"loginType\":\"manual\""));
+        assert!(post.contains("\"uin\":\"GID 3001\""));
         assert!(post.contains("\"nick\":\"微信昵称\""));
-        assert!(!post.contains("\"uin\""));
         assert!(!post.contains("\"qq\""));
         assert!(requests[3].starts_with("POST /api/accounts/12/start HTTP/1.1"));
     }
@@ -1493,9 +1532,66 @@ mod tests {
         assert!(!post.contains("\"id\":"));
         assert!(post.contains("\"name\":\"绿意农夫 (5001)\""));
         assert!(post.contains("\"platform\":\"wx\""));
-        assert!(!post.contains("\"uin\""));
+        assert!(post.contains("\"uin\":\"GID 5001\""));
         assert!(!post.contains("\"qq\""));
         assert!(requests[3].starts_with("POST /api/accounts/10/start HTTP/1.1"));
+    }
+
+    #[tokio::test]
+    async fn sync_wechat_omits_uin_when_captured_gid_is_missing() {
+        let (server_url, request_receiver) = serve_http_responses(vec![
+            r#"{"ok":true,"data":{"username":"admin","role":"admin"}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"12","name":"微信小号","username":"admin","platform":"wx","uin":"GID 3001","running":true}]}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"12","name":"微信小号","username":"admin","platform":"wx","uin":"GID 3001","running":true}]}}"#,
+            r#"{"ok":true}"#,
+        ])
+        .await;
+
+        let profile = ServerClient::new()
+            .unwrap()
+            .sync_wechat_code(
+                &server_url,
+                "synthetic-token",
+                WeChatSyncInput {
+                    account_id: Some("12"),
+                    account_name: "微信小号",
+                    code: "syntheticwxcode0123456789abcdef",
+                    captured_gid: None,
+                    captured_open_id: None,
+                    captured_nickname: None,
+                    captured_avatar_url: None,
+                    expected_gid: None,
+                    expected_open_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(profile.gid, "3001");
+        let requests = request_receiver.await.unwrap();
+        let post = &requests[2];
+        assert!(!post.contains("\"uin\""));
+        assert!(!post.contains("\"qq\""));
+    }
+
+    #[tokio::test]
+    async fn parses_wechat_gid_from_uin_label_when_server_omits_gid_field() {
+        let (server_url, _request_receiver) = serve_http_responses(vec![
+            r#"{"ok":true,"data":{"username":"admin","role":"admin"}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"21","name":"小兔和鹿","username":"admin","platform":"wx","uin":"GID 6001","running":true}]}}"#,
+        ])
+        .await;
+
+        let accounts = ServerClient::new()
+            .unwrap()
+            .list_platform_accounts(&server_url, "synthetic-token", "wx")
+            .await
+            .unwrap();
+
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].account_id, "21");
+        assert_eq!(accounts[0].gid, "6001");
+        assert_eq!(accounts[0].qq_number, "");
     }
 
     struct MockServerState {

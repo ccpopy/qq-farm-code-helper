@@ -5,9 +5,9 @@
 ### 桌面端支持微信账号获取 Code 与同步好友
 
 - 新增 QQ / 微信平台切换：支持同时在同一本地代理会话下按平台隔离拦截 `/prod/ws` 登录请求，互不误触。
+- 适配微信登录 `Code` 单次消费限制：开启「同步官方好友」时自动分两步衔接完成（第 1 步透传官方连接读取 `PlayerLogin` 身份与 `FriendService.GetAll` 好友 `GID`，释放连接前自动切换为第 2 步 `HTTP 451` 阻断；第 2 步拦截未消费的新 `Code` 并连同好友一起同步，无需重复点击，避免服务器使用已消费 `Code` 触发 `400`）；关闭该开关时直接 `451` 阻断捕获未消费 `Code`。
 - 自动检测本机微信运行状态（Windows 检查 `Weixin.exe` / `WeChat.exe` / `WeChatAppEx.exe`，macOS 检查 `WeChat` / `WeChatAppEx`），并从服务器拉取当前用户下的 `wx` 平台账号一键同步，或填写备注新增微信账号。
-- 从官方 `UserService.PlayerLogin` 的 `BasicInfo` 提取自身 `GID`、`openId`、昵称与头像（更新已有 `wx` 账号时核对 `GID` 与 `openId`，不一致则拒绝写入；新建时按同 `GID`/`openId` 自动复用或创建）。
-- 兼容微信客户端的 `FriendService.GetAll` 好友快照（并在被动等待超时后按平台主动补发 `GetAll`），继续使用数字好友 `GID` 同步至官方已知好友列表。
+- 从官方 `UserService.PlayerLogin` 的 `BasicInfo` 提取自身 `GID`、`openId`、昵称与头像（更新已有 `wx` 账号时核对 `GID` 与 `openId`，不一致则拒绝写入；同步成功时将自身 `GID` 写入服务器账号 `uin` 字段显示为 `GID <数字>`，解决面板显示「未绑定」并支持跨会话 GID 识别）。
 
 ### Windows / macOS 双端桌面助手
 
