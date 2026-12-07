@@ -16,7 +16,8 @@ struct AccountPayload<'a> {
     login_type: &'static str,
     uin: &'a str,
     qq: &'a str,
-    nick: &'a str,
+    #[serde(rename = "nickCustomized", skip_serializing_if = "Option::is_none")]
+    nick_customized: Option<bool>,
     avatar: &'a str,
 }
 
@@ -31,8 +32,8 @@ struct WeChatAccountPayload<'a> {
     login_type: &'static str,
     #[serde(skip_serializing_if = "str::is_empty")]
     uin: &'a str,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    nick: &'a str,
+    #[serde(rename = "nickCustomized", skip_serializing_if = "Option::is_none")]
+    nick_customized: Option<bool>,
     #[serde(skip_serializing_if = "str::is_empty")]
     avatar: &'a str,
 }
@@ -78,7 +79,6 @@ pub struct AccountProfile {
 pub struct SyncAccountInput<'a> {
     pub account_name: &'a str,
     pub qq_number: &'a str,
-    pub nickname: &'a str,
     pub avatar_url: &'a str,
     pub code: &'a str,
     pub expected_gid: Option<&'a str>,
@@ -90,7 +90,6 @@ pub struct WeChatSyncInput<'a> {
     pub code: &'a str,
     pub captured_gid: Option<&'a str>,
     pub captured_open_id: Option<&'a str>,
-    pub captured_nickname: Option<&'a str>,
     pub captured_avatar_url: Option<&'a str>,
     pub expected_gid: Option<&'a str>,
     pub expected_open_id: Option<&'a str>,
@@ -221,7 +220,8 @@ impl ServerClient {
             login_type: "manual",
             uin: qq_number,
             qq: qq_number,
-            nick: input.nickname,
+            // qq-farm preserves the stored nick (including an empty value) and skips login-time autofill.
+            nick_customized: existing.as_ref().map(|_| true),
             avatar,
         };
         let response = self
@@ -299,7 +299,6 @@ impl ServerClient {
         }
         let captured_gid = normalized_optional(input.captured_gid);
         let captured_open_id = normalized_optional(input.captured_open_id);
-        let captured_nickname = normalized_optional(input.captured_nickname);
         let captured_avatar_url = normalized_optional(input.captured_avatar_url);
 
         let connection = self.get_connection_info(server_url, token).await?;
@@ -341,17 +340,11 @@ impl ServerClient {
             if !existing_name.is_empty() {
                 existing_name
             } else {
-                normalized_optional(Some(input.account_name))
-                    .or(captured_nickname)
-                    .unwrap_or("微信农场")
+                normalized_optional(Some(input.account_name)).unwrap_or("微信农场")
             }
         } else {
-            new_account_name = resolve_new_wechat_account_name(
-                account_list,
-                input.account_name,
-                captured_nickname,
-                captured_gid,
-            )?;
+            new_account_name =
+                resolve_new_wechat_account_name(account_list, input.account_name, captured_gid)?;
             &new_account_name
         };
 
@@ -366,7 +359,7 @@ impl ServerClient {
             platform: "wx",
             login_type: "manual",
             uin: &wechat_uin,
-            nick: captured_nickname.unwrap_or(""),
+            nick_customized: existing.as_ref().map(|_| true),
             avatar: captured_avatar_url.unwrap_or(""),
         };
         let response = self
@@ -584,12 +577,6 @@ fn known_friend_gid_count(data: &Value) -> Result<usize, String> {
         .ok_or_else(|| "服务器返回的好友 GID 设置无效".to_owned())
 }
 
-impl AccountProfile {
-    pub(crate) fn has_game_identity(&self) -> bool {
-        !self.nickname.is_empty() && (!self.gid.is_empty() || !self.open_id.is_empty())
-    }
-}
-
 fn existing_qq_account(
     data: &Value,
     qq_number: &str,
@@ -784,7 +771,6 @@ fn find_matching_wechat_account(
 fn resolve_new_wechat_account_name(
     account_list: &[Value],
     requested_name: &str,
-    captured_nickname: Option<&str>,
     captured_gid: Option<&str>,
 ) -> Result<String, String> {
     let has_name = |candidate: &str| {
@@ -800,7 +786,7 @@ fn resolve_new_wechat_account_name(
         }
         return Ok(requested.to_owned());
     }
-    let base = captured_nickname.unwrap_or("微信农场");
+    let base = "微信农场";
     if !has_name(base) {
         return Ok(base.to_owned());
     }
@@ -1028,7 +1014,6 @@ mod tests {
                 SyncAccountInput {
                     account_name: "Windows QQ",
                     qq_number: "12345678",
-                    nickname: "本机昵称",
                     avatar_url: "https://example.com/local-avatar.png",
                     code: "testcode0123456789abcdef0123456789",
                     expected_gid: None,
@@ -1055,7 +1040,7 @@ mod tests {
         assert!(request.contains("\"loginType\":\"manual\""));
         assert!(request.contains("\"name\":\"Windows QQ (12345678)\""));
         assert!(request.contains("\"uin\":\"12345678\""));
-        assert!(request.contains("\"nick\":\"本机昵称\""));
+        assert!(!request.contains("\"nick\":"));
         assert!(request.contains("example.com/local-avatar.png"));
         assert!(!request.contains("\"id\":"));
         assert!(requests[3].starts_with("POST /api/accounts/7/start HTTP/1.1"));
@@ -1067,13 +1052,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_updates_oldest_matching_qq_account_and_preserves_its_name() {
+    async fn sync_reuses_oldest_qq_account_and_preserves_remark_and_empty_nickname() {
         let (server_url, request_receiver) = serve_http_responses(vec![
             r#"{"ok":true,"data":{"username":"admin","role":"admin"}}"#,
             r#"{"ok":true,"data":{"accounts":[{"id":"2","name":"主号原配置","username":"admin","platform":"qq","uin":"12345678","running":false},{"id":"7","name":"重复账号","username":"admin","platform":"qq","uin":"12345678","running":true},{"id":"8","name":"其他用户账号","username":"alice","platform":"qq","uin":"12345678","running":true}]}}"#,
-            r#"{"ok":true,"data":{"accounts":[{"id":"2","name":"主号原配置","username":"admin","platform":"qq","nick":"测试农夫","uin":"12345678","gid":1027000001,"openId":"openid-test","running":false},{"id":"7","name":"重复账号","username":"admin","platform":"qq","uin":"12345678","running":true}]}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"2","name":"主号原配置","username":"admin","platform":"qq","nick":"","nickCustomized":true,"uin":"12345678","gid":1027000001,"openId":"openid-test","running":false},{"id":"7","name":"重复账号","username":"admin","platform":"qq","uin":"12345678","running":true}]}}"#,
             r#"{"ok":true}"#,
-            r#"{"ok":true,"data":{"accounts":[{"id":"2","name":"主号原配置","username":"admin","platform":"qq","nick":"测试农夫","uin":"12345678","gid":1027000001,"openId":"openid-test","running":true},{"id":"7","name":"重复账号","username":"admin","platform":"qq","uin":"12345678","running":true}]}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"2","name":"主号原配置","username":"admin","platform":"qq","nick":"","nickCustomized":true,"uin":"12345678","gid":1027000001,"openId":"openid-test","running":true},{"id":"7","name":"重复账号","username":"admin","platform":"qq","uin":"12345678","running":true}]}}"#,
         ])
         .await;
 
@@ -1085,7 +1070,6 @@ mod tests {
                 SyncAccountInput {
                     account_name: "Windows QQ",
                     qq_number: "12345678",
-                    nickname: "本机昵称",
                     avatar_url: "",
                     code: "newcode0123456789abcdef0123456789",
                     expected_gid: None,
@@ -1096,12 +1080,15 @@ mod tests {
 
         assert_eq!(profile.account_id, "2");
         assert_eq!(profile.account_name, "主号原配置");
+        assert!(profile.nickname.is_empty());
         assert!(profile.running);
         let requests = request_receiver.await.unwrap();
         let request = &requests[2];
         assert!(request.contains("\"id\":\"2\""));
         assert!(request.contains("\"name\":\"主号原配置\""));
         assert!(request.contains("\"code\":\"newcode0123456789abcdef0123456789\""));
+        assert!(request.contains("\"nickCustomized\":true"));
+        assert!(!request.contains("\"nick\":"));
         assert!(!request.contains("\"id\":\"7\""));
         assert!(requests[3].starts_with("POST /api/accounts/2/start HTTP/1.1"));
         assert!(requests[4].starts_with("GET /api/accounts HTTP/1.1"));
@@ -1125,7 +1112,6 @@ mod tests {
                 SyncAccountInput {
                     account_name: "Windows QQ",
                     qq_number: "12345678",
-                    nickname: "本机昵称",
                     avatar_url: "",
                     code: "newcode0123456789abcdef0123456789",
                     expected_gid: None,
@@ -1158,7 +1144,6 @@ mod tests {
                 SyncAccountInput {
                     account_name: "Windows QQ",
                     qq_number: "12345678",
-                    nickname: "本机昵称",
                     avatar_url: "",
                     code: "newcode0123456789abcdef0123456789",
                     expected_gid: None,
@@ -1183,7 +1168,6 @@ mod tests {
                 SyncAccountInput {
                     account_name: "Windows QQ",
                     qq_number: "",
-                    nickname: "未确认账号",
                     avatar_url: "",
                     code: "testcode0123456789abcdef0123456789",
                     expected_gid: None,
@@ -1209,7 +1193,6 @@ mod tests {
                 SyncAccountInput {
                     account_name: "Windows QQ",
                     qq_number: "12345678",
-                    nickname: "本机昵称",
                     avatar_url: "",
                     code: "newcode0123456789abcdef0123456789",
                     expected_gid: Some("9999999999"),
@@ -1342,7 +1325,7 @@ mod tests {
     async fn sync_wechat_updates_existing_account_without_qq_fields() {
         let (server_url, request_receiver) = serve_http_responses(vec![
             r#"{"ok":true,"data":{"username":"admin","role":"admin"}}"#,
-            r#"{"ok":true,"data":{"accounts":[{"id":"12","name":"微信小号原名","username":"admin","platform":"wx","gid":3001,"openId":"wx-open-12","running":false}]}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"12","name":"微信小号原名","username":"admin","platform":"wx","nick":"微信昵称","gid":3001,"openId":"wx-open-12","running":false}]}}"#,
             r#"{"ok":true,"data":{"accounts":[{"id":"12","name":"微信小号原名","username":"admin","platform":"wx","nick":"微信昵称","gid":3001,"openId":"wx-open-12","avatar":"https://example.com/wx12.png","running":false}]}}"#,
             r#"{"ok":true}"#,
             r#"{"ok":true,"data":{"accounts":[{"id":"12","name":"微信小号原名","username":"admin","platform":"wx","nick":"微信昵称","gid":3001,"openId":"wx-open-12","avatar":"https://example.com/wx12.png","running":true}]}}"#,
@@ -1360,7 +1343,6 @@ mod tests {
                     code: "syntheticwxcode0123456789abcdef",
                     captured_gid: Some("3001"),
                     captured_open_id: Some("wx-open-12"),
-                    captured_nickname: Some("微信昵称"),
                     captured_avatar_url: Some("https://example.com/wx12.png"),
                     expected_gid: Some("3001"),
                     expected_open_id: Some("wx-open-12"),
@@ -1371,6 +1353,7 @@ mod tests {
 
         assert_eq!(profile.account_id, "12");
         assert_eq!(profile.account_name, "微信小号原名");
+        assert_eq!(profile.nickname, "微信昵称");
         assert_eq!(profile.platform, "wx");
         assert!(profile.running);
         let requests = request_receiver.await.unwrap();
@@ -1381,7 +1364,8 @@ mod tests {
         assert!(post.contains("\"platform\":\"wx\""));
         assert!(post.contains("\"loginType\":\"manual\""));
         assert!(post.contains("\"uin\":\"GID 3001\""));
-        assert!(post.contains("\"nick\":\"微信昵称\""));
+        assert!(post.contains("\"nickCustomized\":true"));
+        assert!(!post.contains("\"nick\":"));
         assert!(!post.contains("\"qq\""));
         assert!(requests[3].starts_with("POST /api/accounts/12/start HTTP/1.1"));
     }
@@ -1405,7 +1389,6 @@ mod tests {
                     code: "syntheticwxcode0123456789abcdef",
                     captured_gid: Some("9999"),
                     captured_open_id: Some("wx-open-12"),
-                    captured_nickname: None,
                     captured_avatar_url: None,
                     expected_gid: None,
                     expected_open_id: None,
@@ -1439,7 +1422,6 @@ mod tests {
                     code: "syntheticwxcode0123456789abcdef",
                     captured_gid: Some("3001"),
                     captured_open_id: Some("wx-open-other"),
-                    captured_nickname: None,
                     captured_avatar_url: None,
                     expected_gid: None,
                     expected_open_id: None,
@@ -1478,7 +1460,6 @@ mod tests {
                     code: "syntheticwxcode0123456789abcdef",
                     captured_gid: Some("4001"),
                     captured_open_id: Some("wx-open-4001"),
-                    captured_nickname: Some("新昵称"),
                     captured_avatar_url: None,
                     expected_gid: None,
                     expected_open_id: None,
@@ -1498,8 +1479,8 @@ mod tests {
     async fn sync_wechat_creates_new_account_and_starts_it() {
         let (server_url, request_receiver) = serve_http_responses(vec![
             r#"{"ok":true,"data":{"username":"admin","role":"admin"}}"#,
-            r#"{"ok":true,"data":{"accounts":[{"id":"3","name":"绿意农夫","username":"admin","platform":"qq","uin":"100001","running":true}]}}"#,
-            r#"{"ok":true,"data":{"accounts":[{"id":"3","name":"绿意农夫","username":"admin","platform":"qq","uin":"100001","running":true},{"id":"10","name":"绿意农夫 (5001)","username":"admin","platform":"wx","nick":"绿意农夫","gid":5001,"openId":"wx-open-5001","avatar":"https://example.com/wx5001.png","running":true}]}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"3","name":"微信农场","username":"admin","platform":"qq","uin":"100001","running":true}]}}"#,
+            r#"{"ok":true,"data":{"accounts":[{"id":"3","name":"微信农场","username":"admin","platform":"qq","uin":"100001","running":true},{"id":"10","name":"微信农场 (5001)","username":"admin","platform":"wx","gid":5001,"openId":"wx-open-5001","avatar":"https://example.com/wx5001.png","running":true}]}}"#,
             r#"{"ok":true}"#,
         ])
         .await;
@@ -1515,7 +1496,6 @@ mod tests {
                     code: "syntheticwxcode0123456789abcdef",
                     captured_gid: Some("5001"),
                     captured_open_id: Some("wx-open-5001"),
-                    captured_nickname: Some("绿意农夫"),
                     captured_avatar_url: Some("https://example.com/wx5001.png"),
                     expected_gid: None,
                     expected_open_id: None,
@@ -1525,14 +1505,15 @@ mod tests {
             .unwrap();
 
         assert_eq!(profile.account_id, "10");
-        assert_eq!(profile.account_name, "绿意农夫 (5001)");
+        assert_eq!(profile.account_name, "微信农场 (5001)");
         assert_eq!(profile.platform, "wx");
         let requests = request_receiver.await.unwrap();
         let post = &requests[2];
         assert!(!post.contains("\"id\":"));
-        assert!(post.contains("\"name\":\"绿意农夫 (5001)\""));
+        assert!(post.contains("\"name\":\"微信农场 (5001)\""));
         assert!(post.contains("\"platform\":\"wx\""));
         assert!(post.contains("\"uin\":\"GID 5001\""));
+        assert!(!post.contains("\"nick\":"));
         assert!(!post.contains("\"qq\""));
         assert!(requests[3].starts_with("POST /api/accounts/10/start HTTP/1.1"));
     }
@@ -1558,7 +1539,6 @@ mod tests {
                     code: "syntheticwxcode0123456789abcdef",
                     captured_gid: None,
                     captured_open_id: None,
-                    captured_nickname: None,
                     captured_avatar_url: None,
                     expected_gid: None,
                     expected_open_id: None,

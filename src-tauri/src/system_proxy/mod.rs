@@ -1,4 +1,6 @@
+#[cfg(target_os = "macos")]
 use serde_json::Value;
+#[cfg(target_os = "macos")]
 use std::{fs, path::Path};
 
 #[cfg(windows)]
@@ -11,6 +13,7 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::SystemProxyManager;
 
+#[cfg(target_os = "macos")]
 pub(super) fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
     let temporary = path.with_extension("json.tmp");
     let content =

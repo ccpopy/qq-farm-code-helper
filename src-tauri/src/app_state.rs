@@ -127,10 +127,8 @@ impl AppCore {
     }
 
     pub fn recover_stale(&self) {
-        let result = self
-            .proxy_manager
-            .recover_stale()
-            .and_then(|_| self.certificates.recover_stale());
+        let proxy_result = self.restore_system_proxy();
+        let result = proxy_result.and(self.certificates.recover_stale());
         if let Err(error) = result {
             *self.startup_warning.blocking_lock() =
                 Some(format!("上次异常退出后的网络恢复未完全成功: {error}"));
@@ -565,9 +563,9 @@ impl AppCore {
                     settings.proxy_port
                 )
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
             {
-                format!("代理端口 {}", settings.proxy_port)
+                format!("本地监听 127.0.0.1:{}", settings.proxy_port)
             }
         };
         let (tls, listener) = self
@@ -642,7 +640,10 @@ impl AppCore {
         )
         .await;
 
-        if let Err(error) = self.enable_system_proxy(settings.proxy_port).await {
+        #[cfg(target_os = "macos")]
+        if let Err(error) =
+            tokio::task::block_in_place(|| self.proxy_manager.enable(settings.proxy_port))
+        {
             let _ = self.stop_transport().await;
             if let Some(session) = self.take_protocol_session().await
                 && let Ok(owned) = Arc::try_unwrap(session)
@@ -717,12 +718,17 @@ impl AppCore {
             StatusPayload::new(
                 "stopped",
                 "协议模式已停止",
-                protocol_capture_completion_detail(&summary, "网络已恢复"),
+                protocol_capture_completion_detail(&summary, stopped_transport_detail()),
                 false,
             )
             .with_capture_directory(&summary.directory)
         } else {
-            StatusPayload::new("stopped", "已停止", "网络已恢复", self.has_code().await)
+            StatusPayload::new(
+                "stopped",
+                "已停止",
+                stopped_transport_detail(),
+                self.has_code().await,
+            )
         };
         self.publish(app, status).await;
         Ok(())
@@ -737,15 +743,15 @@ impl AppCore {
             StatusPayload::new(
                 "idle",
                 "协议模式已清理",
-                protocol_capture_completion_detail(&summary, "网络已清理"),
+                protocol_capture_completion_detail(&summary, stopped_transport_detail()),
                 false,
             )
             .with_capture_directory(&summary.directory)
         } else {
             StatusPayload::new(
                 "idle",
-                "网络已清理",
-                "代理已关闭，临时证书已移除",
+                "清理完成",
+                stopped_transport_detail(),
                 self.has_code().await,
             )
         };
@@ -1058,7 +1064,6 @@ impl AppCore {
                     SyncAccountInput {
                         account_name: &settings.account_name,
                         qq_number: qq,
-                        nickname: &locked_identity.nickname,
                         avatar_url: &locked_identity.avatar_url,
                         code: &captured.code,
                         expected_gid: qq_identity::is_manual_identity_mode()
@@ -1130,9 +1135,6 @@ impl AppCore {
             let token = token.ok_or_else(|| "未配置服务器 Token".to_owned())?;
             let client = ServerClient::new()?;
             let own_identity = captured.own_identity.as_ref();
-            let captured_nickname = own_identity
-                .map(|identity| identity.nickname.trim())
-                .filter(|value| !value.is_empty());
             let captured_avatar_url = own_identity
                 .map(|identity| identity.avatar_url.trim())
                 .filter(|value| !value.is_empty());
@@ -1146,7 +1148,6 @@ impl AppCore {
                         code: &captured.code,
                         captured_gid: captured_own_gid(captured),
                         captured_open_id: captured_own_open_id(captured),
-                        captured_nickname,
                         captured_avatar_url,
                         expected_gid: wx_target.expected_gid.as_deref(),
                         expected_open_id: wx_target.expected_open_id.as_deref(),
@@ -1613,17 +1614,23 @@ impl AppCore {
         tokio::task::block_in_place(|| certificates.cleanup())
     }
 
-    async fn enable_system_proxy(&self, port: u16) -> Result<(), String> {
-        let proxy_manager = &self.proxy_manager;
-        tokio::task::block_in_place(|| proxy_manager.enable(port))
+    fn restore_system_proxy(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            self.proxy_manager
+                .restore_legacy(|| self.settings.load().map(|settings| settings.proxy_port))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.proxy_manager.recover_stale()
+        }
     }
 
     async fn recover_network(&self) -> Result<(), String> {
         let _recovery = self.network_recovery.lock().await;
-        let proxy_manager = &self.proxy_manager;
         let certificates = &self.certificates;
         tokio::task::block_in_place(|| {
-            let proxy_result = proxy_manager.restore();
+            let proxy_result = self.restore_system_proxy();
             let certificate_result = certificates.cleanup();
             proxy_result.and(certificate_result)
         })
@@ -1787,6 +1794,17 @@ fn idle_status(protocol_mode: bool) -> StatusPayload {
 
 fn ready_status() -> StatusPayload {
     StatusPayload::new("ready", "代理运行中", "选择账号继续同步", false)
+}
+
+fn stopped_transport_detail() -> &'static str {
+    #[cfg(windows)]
+    {
+        "本地代理已停止，临时证书已清理"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "网络已恢复"
+    }
 }
 
 fn capture_hint(
@@ -1993,13 +2011,10 @@ fn friend_gids_without_self(captured_gids: &[String], own_gid: &str) -> Vec<Stri
 }
 
 fn apply_captured_identity(profile: &mut AccountProfile, captured: &proxy::CapturedLogin) {
-    if let Some(own) = captured.own_identity.as_ref() {
-        if profile.nickname.is_empty() && !own.nickname.trim().is_empty() {
-            profile.nickname = own.nickname.trim().to_owned();
-        }
-        if profile.avatar_url.is_empty() && !own.avatar_url.trim().is_empty() {
-            profile.avatar_url = own.avatar_url.trim().to_owned();
-        }
+    if profile.avatar_url.is_empty()
+        && let Some(own) = captured.own_identity.as_ref()
+    {
+        profile.avatar_url = own.avatar_url.trim().to_owned();
     }
     if let Some(gid) = captured_own_gid(captured) {
         profile.gid = gid.to_owned();
@@ -2039,7 +2054,7 @@ fn format_remote_identity_summary(profile: &AccountProfile) -> String {
     } else {
         profile.nickname.as_str()
     };
-    if profile.has_game_identity() {
+    if !profile.gid.is_empty() || !profile.open_id.is_empty() {
         let identity = if !profile.gid.is_empty() {
             format!("GID {}", profile.gid)
         } else {

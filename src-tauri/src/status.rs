@@ -9,7 +9,7 @@ pub struct StatusPayload {
     pub detail: String,
     pub code_available: bool,
     pub profile: Option<AccountProfile>,
-    /// 代理与临时证书是否仍在接管网络；切换账号期间保持为 true。
+    /// 本地代理会话是否运行；切换账号期间保持为 true。
     pub session_active: bool,
     /// 当前是否处于协议监听模式。
     pub protocol_mode: bool,
@@ -29,12 +29,11 @@ pub struct StatusPayload {
 
 impl StatusPayload {
     pub fn idle() -> Self {
-        Self::new(
-            "idle",
-            "未接管网络",
-            "启动代理，或选择账号直接同步。",
-            false,
-        )
+        #[cfg(windows)]
+        let (title, detail) = ("本地代理未启动", "客户端需主动连接本地代理。");
+        #[cfg(target_os = "macos")]
+        let (title, detail) = ("未接管网络", "启动代理，或选择账号开始同步。");
+        Self::new("idle", title, detail, false)
     }
 
     pub fn new(

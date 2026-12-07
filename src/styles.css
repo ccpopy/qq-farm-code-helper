@@ -248,13 +248,13 @@ button:focus-visible, .switch-field input:focus-visible + i, .protocol-toggle in
   transition: border-color 200ms ease, background 200ms ease;
 }
 
-/* 代理接管期间整条换成浅绿底，提示网络仍处于接管状态。 */
+/* 代理运行期间用浅绿底提示会话仍在监听。 */
 .session-card.running { border-color: var(--line-green); background: linear-gradient(100deg, #eef6e5 0%, var(--card) 62%); }
 .session-card.protocol-enabled { border-color: #dfd3bc; background: linear-gradient(100deg, #fff6e4 0%, var(--card) 62%); }
 .session-card .status-signal { align-self: start; margin-top: 21px; }
 .session-copy { min-width: 0; }
 .session-copy h2 { margin: 0; color: var(--text); font-size: 17px; }
-.session-copy > p:last-child { margin: 4px 0 0; overflow: hidden; color: var(--muted); font-size: 11px; line-height: 1.5; text-overflow: ellipsis; white-space: nowrap; }
+.session-copy > p:last-child { margin: 4px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .session-side { display: flex; align-items: center; gap: 10px; }
 .session-tally { padding: 5px 9px; color: #39733a; border: 1px solid #c6dcb5; border-radius: 999px; background: #eaf4df; font: 700 10px Bahnschrift, sans-serif; letter-spacing: 0.03em; white-space: nowrap; }
 .session-side .secondary-action, .session-side .primary-action { font-size: 12px; }

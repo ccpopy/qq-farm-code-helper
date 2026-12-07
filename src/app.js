@@ -404,7 +404,7 @@ function applyPlatformCopy() {
     ? '选择服务器已有微信账号，或填写备注新增后点“新增并同步”。开启「同步官方好友」时会自动分两步：第 1 步读取好友并绑定账号 GID，第 2 步自动拦截未消费的新 Code 同步上线（若小程序未自动重连，重新进入一次即可）；关闭开关则直接拦截未消费 Code。'
     : (manual
       ? '请先关掉 Surge 的系统代理（菜单栏 Surge 图标取消 Set as System Proxy）。填写当前 QQ 号后再进农场；捕获后会请你确认账号。'
-      : '启动代理后将持续复用同一网络会话：单账号切号自动准备同步，多账号可随时一键切换，完成后点“停止并恢复网络”结束。')
+      : '代理运行时可直接切换账号，完成后点“停止并清理”。')
   syncPlatformTabs()
 }
 
@@ -492,7 +492,7 @@ function syncModePresentation() {
   elements.protocolModeNotice.classList.toggle('hidden', !protocolMode)
   if (elements.protocolModeNoticeCopy) {
     elements.protocolModeNoticeCopy.textContent = currentSession.active && protocolMode
-      ? '正在复用当前代理监听网关消息；关闭开关即可切回账号同步，无需停止网络。'
+      ? '正在复用当前代理监听网关消息。关闭开关可切回账号同步。'
       : '启动后显示代理端口和日志目录。'
   }
   elements.protocolFlow.classList.toggle('hidden', !protocolMode)
@@ -500,7 +500,7 @@ function syncModePresentation() {
   elements.protocolFlowPort.textContent = String(port)
   elements.startButton.classList.toggle('hidden', currentSession.active)
   elements.stopButton.classList.toggle('hidden', !currentSession.active)
-  elements.sessionLabel.textContent = protocolMode ? '协议模式' : '网络接管'
+  elements.sessionLabel.textContent = protocolMode ? '协议模式' : (isManualIdentity() ? '网络接管' : '本地代理')
 }
 
 function syncTaskUi() {
@@ -1150,11 +1150,18 @@ function describeTarget(targetKey, explicitPlatform) {
 }
 
 function sessionCopy(status) {
-  if (status.protocol_mode)
-    return { title: '协议模式', detail: `代理端口 ${status.proxy_port}` }
+  const port = status.proxy_port || elements.proxyPort.value || 8899
+  const systemProxy = isManualIdentity()
+  const listener = systemProxy ? `端口 ${port}` : `127.0.0.1:${port}`
+  if (status.protocol_mode) {
+    return {
+      title: '协议模式',
+      detail: systemProxy ? `代理${listener}` : `本地监听 ${listener} · 客户端需主动连接`,
+    }
+  }
   if (isProtocolMode() || !status.session_active)
     return { title: status.title, detail: status.detail }
-  const port = status.proxy_port || elements.proxyPort.value || 8899
+  const title = `代理运行中 · ${listener}`
   const armedQq = status.armed_qq
   if (armedQq) {
     const armedPlatform = status.armed_platform || targetPlatformForKey(armedQq)
@@ -1170,8 +1177,8 @@ function sessionCopy(status) {
         prompt = '在微信打开「QQ经典农场」小程序获取 Code'
     }
     return {
-      title: `代理运行中 · 端口 ${port}`,
-      detail: `${who} · ${prompt}`,
+      title,
+      detail: `${who} · ${systemProxy ? '' : '客户端接入代理后，'}${prompt}`,
     }
   }
   if (accountSyncStates.size > 0) {
@@ -1179,13 +1186,12 @@ function sessionCopy(status) {
     const who = describeTarget(syncingKey)
     const extra = accountSyncStates.size > 1 ? ` 等 ${accountSyncStates.size} 个账号` : ''
     return {
-      title: `代理运行中 · 端口 ${port}`,
+      title,
       detail: `${who}${extra}正在后台同步 · 可直接选择下一个账号`,
     }
   }
-  if (status.phase === 'ready' && status.detail)
-    return { title: `代理运行中 · 端口 ${port}`, detail: status.detail }
-  return { title: `代理运行中 · 端口 ${port}`, detail: '选择账号开始同步' }
+  const detail = status.phase === 'ready' && status.detail ? status.detail : '选择账号开始同步'
+  return { title, detail: systemProxy ? detail : `客户端需主动连接本地代理 · ${detail}` }
 }
 
 function renderStatus(status, { notify = false } = {}) {
@@ -1496,7 +1502,7 @@ async function stopCapture() {
   if (stopPending)
     return
   stopPending = true
-  setBusy(elements.stopButton, true, '正在恢复…')
+  setBusy(elements.stopButton, true, '正在清理…')
   syncTaskUi()
   renderAccounts()
   try {
@@ -1517,7 +1523,7 @@ async function cleanupNetwork() {
   setBusy(elements.cleanupButton, true, '清理中…')
   try {
     await invoke('cleanup_network')
-    showMessage('系统代理与临时证书均已恢复并清理。', { type: 'success', title: '网络环境已清理' })
+    showMessage('本地代理已停止，临时证书已清理。', { type: 'success', title: '清理完成' })
   }
   catch (error) {
     showMessage(String(error), { type: 'error', title: '网络清理失败' })

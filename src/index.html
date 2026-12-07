@@ -24,7 +24,7 @@
         <h1>Code 获取助手</h1>
         <p class="brand-subtitle" id="brandSubtitle">从本机 QQ / 微信获取农场登录 Code</p>
       </div>
-      <button class="version-chip" id="versionChip" type="button" aria-label="应用版本">v0.3.0</button>
+      <button class="version-chip" id="versionChip" type="button" aria-label="应用版本">v0.3.1</button>
     </div>
   </header>
 
@@ -34,17 +34,17 @@
         <section class="card session-card reveal reveal-2" id="sessionCard" aria-live="polite">
           <div class="status-signal" id="statusSignal"><span></span></div>
           <div class="session-copy">
-            <p class="section-label" id="sessionLabel">网络接管</p>
-            <h2 id="statusTitle">未接管网络</h2>
-            <p id="statusDetail">启动代理，或选择账号直接同步。</p>
+            <p class="section-label" id="sessionLabel">本地代理</p>
+            <h2 id="statusTitle">本地代理未启动</h2>
+            <p id="statusDetail">客户端需主动连接本地代理。</p>
           </div>
           <div class="session-side">
             <span class="session-tally hidden" id="sessionTally"></span>
-            <button class="primary-action" id="startButton" type="button">
+            <button class="primary-action" id="startButton" type="button" aria-describedby="statusDetail">
               <span class="button-dot"></span>
               <span id="startButtonText">启动代理</span>
             </button>
-            <button class="secondary-action hidden" id="stopButton" type="button" disabled>停止并恢复网络</button>
+            <button class="secondary-action hidden" id="stopButton" type="button" disabled>停止并清理</button>
           </div>
           <div class="capture-directory hidden" id="captureDirectory">
             <div class="capture-directory-heading">
@@ -60,7 +60,7 @@
             <div><span>01</span><strong>代理端口</strong><small id="protocolFlowPort">8899</small></div>
             <div><span>02</span><strong>监听连接</strong><small>QQ / 微信农场</small></div>
             <div><span>03</span><strong>写入日志</strong><small>会话目录</small></div>
-            <div><span>04</span><strong>停止</strong><small>恢复网络</small></div>
+            <div><span>04</span><strong>停止</strong><small>清理临时证书</small></div>
           </div>
         </section>
 
@@ -106,7 +106,7 @@
             </label>
             <button class="save-action" id="wechatNewButton" type="submit">新增并同步</button>
           </form>
-          <p class="accounts-note" id="accountsNote">启动代理后将持续复用同一网络会话：单账号切号自动准备同步，多账号可随时一键切换，完成后点“停止并恢复网络”结束。</p>
+          <p class="accounts-note" id="accountsNote">代理运行时可直接切换账号，完成后点“停止并清理”。</p>
         </section>
 
         <section class="card settings-card reveal reveal-4" id="settingsCard">
@@ -192,7 +192,7 @@
                 <p class="section-label">APP UPDATE</p>
                 <h2 id="updateHeading">应用更新</h2>
               </div>
-              <span class="update-version" id="updateVersion">v0.3.0</span>
+              <span class="update-version" id="updateVersion">v0.3.1</span>
             </div>
             <p class="update-status" id="updateStatus" aria-live="polite">启动后自动检查 GitHub Release，也可以手动检查。</p>
             <p class="update-target" id="updateTarget">更新会保留当前程序所在目录。</p>
