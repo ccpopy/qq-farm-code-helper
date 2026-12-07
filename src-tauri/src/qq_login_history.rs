@@ -90,6 +90,9 @@ fn persist_accounts(path: &PathBuf, accounts: &[ObservedQqAccount]) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_HISTORY: AtomicUsize = AtomicUsize::new(0);
 
     fn account(qq_number: &str, nickname: &str) -> ObservedQqAccount {
         ObservedQqAccount {
@@ -101,14 +104,15 @@ mod tests {
 
     fn temp_history() -> (PathBuf, QqLoginHistory) {
         let directory = std::env::temp_dir().join(format!(
-            "qq-farm-code-helper-history-{}-{}",
+            "qq-farm-code-helper-history-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_HISTORY.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&directory).unwrap();
+        fs::create_dir(&directory).unwrap();
         let history = QqLoginHistory::new(directory.clone());
         (directory, history)
     }
