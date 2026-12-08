@@ -129,6 +129,7 @@ fn main() {
             commands::cleanup_network,
             commands::get_captured_code,
             commands::open_capture_directory,
+            commands::get_protocol_capture_stats,
             commands::detect_local_qqs,
             commands::sync_account,
             commands::list_wechat_accounts,

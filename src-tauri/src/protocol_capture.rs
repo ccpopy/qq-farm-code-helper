@@ -50,6 +50,28 @@ pub(crate) struct CaptureSummary {
     pub total_bytes: u64,
 }
 
+/// 协议监听期间供界面轮询的实时统计。目录与状态里的 capture_directory 同源，
+/// 便于前端确认统计属于当前显示的会话。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProtocolCaptureStats {
+    pub(crate) directory: String,
+    pub(crate) connection_count: u64,
+    pub(crate) message_count: u64,
+    pub(crate) total_bytes: u64,
+}
+
+impl From<CaptureSummary> for ProtocolCaptureStats {
+    fn from(summary: CaptureSummary) -> Self {
+        Self {
+            directory: summary.directory.to_string_lossy().into_owned(),
+            connection_count: summary.connection_count,
+            message_count: summary.message_count,
+            total_bytes: summary.total_bytes,
+        }
+    }
+}
+
 pub(crate) struct ProtocolCaptureSession {
     directory: PathBuf,
     writer: Mutex<CaptureWriter>,
@@ -642,6 +664,15 @@ mod tests {
         assert_eq!(summary.connection_count, 2);
         assert_eq!(summary.message_count, 2);
         assert_eq!(summary.total_bytes, 12);
+        let stats = ProtocolCaptureStats::from(summary.clone());
+        assert_eq!(
+            stats.directory,
+            summary.directory.to_string_lossy().into_owned()
+        );
+        let stats_json = serde_json::to_value(&stats).unwrap();
+        assert_eq!(stats_json["connectionCount"], 2);
+        assert_eq!(stats_json["messageCount"], 2);
+        assert_eq!(stats_json["totalBytes"], 12);
         assert_eq!(
             fs::read(summary.directory.join("000001-send.bin")).unwrap(),
             b"request"

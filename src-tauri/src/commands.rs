@@ -1,5 +1,6 @@
 use crate::{
     app_state::{AppCore, WeChatAccountsResponse},
+    protocol_capture::ProtocolCaptureStats,
     qq_identity::{self, LocalQqIdentity},
     server_sync::{ConnectionInfo, ServerClient},
     settings::{AppSettings, SettingsView},
@@ -79,8 +80,15 @@ pub async fn test_connection(
 }
 
 #[tauri::command]
-pub async fn start_capture(core: State<'_, Arc<AppCore>>, app: AppHandle) -> Result<(), String> {
-    core.inner().clone().start_capture(app).await
+pub async fn start_capture(
+    core: State<'_, Arc<AppCore>>,
+    app: AppHandle,
+    windows_system_proxy: Option<bool>,
+) -> Result<(), String> {
+    core.inner()
+        .clone()
+        .start_capture(app, windows_system_proxy.unwrap_or_default())
+        .await
 }
 
 #[tauri::command]
@@ -104,6 +112,13 @@ pub async fn get_captured_code(
 #[tauri::command]
 pub async fn open_capture_directory(core: State<'_, Arc<AppCore>>) -> Result<(), String> {
     core.open_capture_directory().await
+}
+
+#[tauri::command]
+pub async fn get_protocol_capture_stats(
+    core: State<'_, Arc<AppCore>>,
+) -> Result<Option<ProtocolCaptureStats>, String> {
+    Ok(core.protocol_capture_stats().await)
 }
 
 #[tauri::command]

@@ -4,9 +4,7 @@ const { listen } = window.__TAURI__.event
 const elements = {
   accountName: document.querySelector('#accountName'),
   accountsCard: document.querySelector('#accountsCard'),
-  accountsCount: document.querySelector('#accountsCount'),
   accountsHeadingText: document.querySelector('#accountsHeadingText'),
-  accountsLabel: document.querySelector('#accountsLabel'),
   accountsNote: document.querySelector('#accountsNote'),
   brandSubtitle: document.querySelector('#brandSubtitle'),
   confirmSync: document.querySelector('#confirmSync'),
@@ -14,7 +12,11 @@ const elements = {
   confirmSyncDetail: document.querySelector('#confirmSyncDetail'),
   copyOnlyButton: document.querySelector('#copyOnlyButton'),
   autoSync: document.querySelector('#autoSync'),
+  captureCard: document.querySelector('#captureCard'),
   captureDirectory: document.querySelector('#captureDirectory'),
+  captureEmpty: document.querySelector('#captureEmpty'),
+  captureState: document.querySelector('#captureState'),
+  captureStats: document.querySelector('#captureStats'),
   captureDirectoryPath: document.querySelector('#captureDirectoryPath'),
   copyCaptureDirectoryButton: document.querySelector('#copyCaptureDirectoryButton'),
   cleanupButton: document.querySelector('#cleanupButton'),
@@ -31,40 +33,37 @@ const elements = {
   plotList: document.querySelector('#plotList'),
   protocolCapture: document.querySelector('#protocolCapture'),
   protocolField: document.querySelector('#protocolField'),
-  protocolFlow: document.querySelector('#protocolFlow'),
-  protocolFlowPort: document.querySelector('#protocolFlowPort'),
-  protocolModeNotice: document.querySelector('#protocolModeNotice'),
-  protocolModeNoticeCopy: document.querySelector('#protocolModeNoticeCopy'),
   proxyPort: document.querySelector('#proxyPort'),
   saveButton: document.querySelector('#saveButton'),
   serverToken: document.querySelector('#serverToken'),
   serverUrl: document.querySelector('#serverUrl'),
   sessionCard: document.querySelector('#sessionCard'),
-  sessionLabel: document.querySelector('#sessionLabel'),
   sessionTally: document.querySelector('#sessionTally'),
   settingsForm: document.querySelector('#settingsForm'),
   settingsCard: document.querySelector('#settingsCard'),
   startButton: document.querySelector('#startButton'),
   startButtonText: document.querySelector('#startButtonText'),
+  statusBadge: document.querySelector('#statusBadge'),
   statusDetail: document.querySelector('#statusDetail'),
   statusSignal: document.querySelector('#statusSignal'),
   statusTitle: document.querySelector('#statusTitle'),
   stopButton: document.querySelector('#stopButton'),
+  systemProxyButton: document.querySelector('#systemProxyButton'),
   syncOfficialFriends: document.querySelector('#syncOfficialFriends'),
   tabQq: document.querySelector('#tabQq'),
+  tabQqCount: document.querySelector('#tabQqCount'),
   tabWx: document.querySelector('#tabWx'),
+  tabWxCount: document.querySelector('#tabWxCount'),
   testButton: document.querySelector('#testButton'),
   toggleToken: document.querySelector('#toggleToken'),
-  tokenHint: document.querySelector('#tokenHint'),
   useManualQqButton: document.querySelector('#useManualQqButton'),
   toastViewport: document.querySelector('#toastViewport'),
+  updateBar: document.querySelector('#updateBar'),
   updateNotes: document.querySelector('#updateNotes'),
   updateProxy: document.querySelector('#updateProxy'),
   updateProxyUrl: document.querySelector('#updateProxyUrl'),
-  updateProxyHint: document.querySelector('#updateProxyHint'),
   updateStatus: document.querySelector('#updateStatus'),
   updateTarget: document.querySelector('#updateTarget'),
-  updateVersion: document.querySelector('#updateVersion'),
   versionChip: document.querySelector('#versionChip'),
   wechatBar: document.querySelector('#wechatBar'),
   wechatDot: document.querySelector('#wechatDot'),
@@ -83,10 +82,15 @@ let activePlatform = 'qq'
 let pendingConfirmQq = ''
 let currentPhase = 'idle'
 let currentCaptureDirectory = ''
+// 当前或最近一次协议抓包会话：{ directory, startedAt, endedAt, observedLive, live, summary }
+let captureSession = null
+let captureTicker = 0
+let captureStatsPending = false
 let currentSession = {
   active: false,
   protocolMode: false,
   proxyPort: null,
+  windowsSystemProxy: false,
   armedQq: null,
   armedPlatform: null,
   target: null,
@@ -340,10 +344,6 @@ function isManualIdentity() {
   return identityMode === 'manual'
 }
 
-function credentialStoreName() {
-  return isManualIdentity() ? '钥匙串' : 'Windows 凭据管理器'
-}
-
 function isWeChatPlatformKey(targetKey) {
   return String(targetKey || '').startsWith('wx:')
 }
@@ -387,9 +387,6 @@ function applyPlatformCopy() {
   elements.brandSubtitle.textContent = isWx
     ? '从本机微信小游戏获取农场登录 Code'
     : (manual ? '从 Mac QQ 获取农场登录 Code' : '从 Windows QQ 获取农场登录 Code')
-  elements.accountsLabel.textContent = isWx
-    ? 'WECHAT MINI PROGRAM'
-    : (manual ? 'MACOS QQ' : 'WINDOWS QQ')
   elements.accountsHeadingText.textContent = isWx ? '微信账号' : '本机账号'
   elements.detectQqButton.title = isWx
     ? '刷新微信状态与服务器账号'
@@ -400,11 +397,9 @@ function applyPlatformCopy() {
   elements.manualAccount.classList.toggle('hidden', isWx || !manual)
   elements.wechatBar.classList.toggle('hidden', !isWx)
   elements.wechatNewForm.classList.toggle('hidden', !isWx)
-  elements.accountsNote.textContent = isWx
-    ? '选择服务器已有微信账号，或填写备注新增后点“新增并同步”。开启「同步官方好友」时会自动分两步：第 1 步读取好友并绑定账号 GID，第 2 步自动拦截未消费的新 Code 同步上线（若小程序未自动重连，重新进入一次即可）；关闭开关则直接拦截未消费 Code。'
-    : (manual
-      ? '请先关掉 Surge 的系统代理（菜单栏 Surge 图标取消 Set as System Proxy）。填写当前 QQ 号后再进农场；捕获后会请你确认账号。'
-      : '代理运行时可直接切换账号，完成后点“停止并清理”。')
+  const note = (!isWx && manual) ? '使用 Surge 时请先取消 Set as System Proxy。' : ''
+  elements.accountsNote.textContent = note
+  elements.accountsNote.classList.toggle('hidden', !note)
   syncPlatformTabs()
 }
 
@@ -433,18 +428,14 @@ function fillSettings(data) {
   elements.protocolCapture.checked = protocolModeUnlocked && savedProtocolCapture
   elements.updateProxy.checked = data.settings.update_proxy !== false
   elements.updateProxyUrl.value = data.settings.update_proxy_url || 'https://ghproxy.net/'
+  elements.serverToken.placeholder = data.token_configured ? '已保存，留空则保持不变' : '输入后台登录 Token'
   syncDeveloperControls()
-  syncUpdateProxyHint()
-  const store = credentialStoreName()
-  elements.tokenHint.textContent = data.token_configured
-    ? `Token 已安全保存在${store}；留空即保留。`
-    : `Token 保存在${store}，不写入配置文件。`
+  syncUpdateProxyState()
   syncTaskUi()
 }
 
 function syncDeveloperControls() {
   elements.protocolField.classList.toggle('hidden', !protocolModeUnlocked)
-  elements.settingsForm.classList.toggle('protocol-locked', !protocolModeUnlocked)
   elements.versionChip.classList.toggle('developer-unlocked', protocolModeUnlocked)
   elements.versionChip.setAttribute('aria-pressed', String(protocolModeUnlocked))
 }
@@ -482,25 +473,30 @@ function handleVersionChipClick() {
 
 function syncModePresentation() {
   const protocolMode = isProtocolMode()
-  const listening = currentSession.active && (currentPhase === 'protocol_listening' || currentSession.protocolMode)
   const port = currentSession.active && currentSession.proxyPort
     ? currentSession.proxyPort
     : (elements.proxyPort.value || 8899)
   elements.settingsCard.classList.toggle('protocol-enabled', protocolMode)
   elements.sessionCard.classList.toggle('protocol-enabled', protocolMode)
   elements.protocolField.classList.toggle('active', protocolMode)
-  elements.protocolModeNotice.classList.toggle('hidden', !protocolMode)
-  if (elements.protocolModeNoticeCopy) {
-    elements.protocolModeNoticeCopy.textContent = currentSession.active && protocolMode
-      ? '正在复用当前代理监听网关消息。关闭开关可切回账号同步。'
-      : '启动后显示代理端口和日志目录。'
-  }
-  elements.protocolFlow.classList.toggle('hidden', !protocolMode)
-  elements.protocolFlow.classList.toggle('listening', listening)
-  elements.protocolFlowPort.textContent = String(port)
   elements.startButton.classList.toggle('hidden', currentSession.active)
   elements.stopButton.classList.toggle('hidden', !currentSession.active)
-  elements.sessionLabel.textContent = protocolMode ? '协议模式' : (isManualIdentity() ? '网络接管' : '本地代理')
+  elements.systemProxyButton.classList.toggle('hidden', isManualIdentity() || currentSession.windowsSystemProxy)
+  if (!currentSession.active && currentPhase !== 'preparing_proxy')
+    renderEndpoint(`127.0.0.1:${port}`)
+}
+
+// 监听地址拆成主机与端口两段，端口是用户可改的部分，单独高亮。
+function renderEndpoint(address) {
+  const text = String(address || '')
+  const split = text.lastIndexOf(':')
+  const host = document.createElement('span')
+  host.className = 'endpoint-host'
+  host.textContent = split > 0 ? text.slice(0, split) : text
+  const port = document.createElement('span')
+  port.className = 'endpoint-port'
+  port.textContent = split > 0 ? text.slice(split) : ''
+  elements.statusTitle.replaceChildren(host, port)
 }
 
 function syncTaskUi() {
@@ -524,9 +520,10 @@ function syncTaskUi() {
   elements.startButton.disabled = sessionActive || stopPending || modeSwitchPending
   elements.startButtonText.textContent = starting
     ? '正在启动…'
-    : (protocolMode ? '启动协议监听' : '启动代理')
+    : (protocolMode ? '启动监听' : '启动代理')
   elements.stopButton.disabled = !currentSession.active || starting || stopPending || modeSwitchPending
   elements.cleanupButton.disabled = starting || stopPending || modeSwitchPending
+  elements.systemProxyButton.disabled = starting || stopPending || modeSwitchPending || currentSession.windowsSystemProxy
   syncWeChatFormState()
   syncModePresentation()
 }
@@ -538,12 +535,9 @@ function syncWeChatFormState() {
   elements.wechatNewButton.textContent = elements.autoSync.checked ? '新增并同步' : '获取新号 Code'
 }
 
-function syncUpdateProxyHint() {
+function syncUpdateProxyState() {
   elements.updateProxy.disabled = updateDownloadInProgress
   elements.updateProxyUrl.disabled = updateDownloadInProgress || !elements.updateProxy.checked
-  elements.updateProxyHint.textContent = elements.updateProxy.checked
-    ? '修改后自动保存；留空恢复默认地址。执行前仍校验 GitHub 官方 SHA-256。'
-    : '直接从 GitHub 下载，执行前校验 GitHub 官方 SHA-256。'
 }
 
 async function persistUpdateProxyPreference() {
@@ -558,7 +552,7 @@ async function persistUpdateProxyPreference() {
 }
 
 async function saveUpdateProxyPreference() {
-  syncUpdateProxyHint()
+  syncUpdateProxyState()
   try {
     await persistUpdateProxyPreference()
     elements.updateProxyUrl.removeAttribute('aria-invalid')
@@ -586,34 +580,37 @@ function releaseNotesSummary(notes) {
     .join(' · ')
 }
 
+function setUpdateTarget(text) {
+  const value = String(text || '').trim()
+  elements.updateTarget.textContent = value
+  elements.updateTarget.classList.toggle('hidden', !value)
+}
+
 function renderUpdate(info) {
   latestUpdate = info
   const currentVersion = `v${info.currentVersion}`
   const latestVersion = `v${info.latestVersion}`
   elements.versionChip.textContent = currentVersion
-  elements.updateVersion.textContent = info.updateAvailable ? `${currentVersion} → ${latestVersion}` : currentVersion
-  elements.updateVersion.classList.toggle('available', info.updateAvailable)
+  elements.updateBar.classList.toggle('available', info.updateAvailable)
   elements.installUpdateButton.classList.toggle('hidden', !info.updateAvailable)
 
   if (info.updateAvailable) {
-    elements.updateStatus.textContent = `发现 ${latestVersion}，更新包 ${formatBytes(info.packageSize)}。`
+    elements.updateStatus.textContent = `可更新到 ${latestVersion} · ${formatBytes(info.packageSize)}`
     if (info.installMode === 'browser') {
       elements.installUpdateButton.textContent = '打开下载页'
-      elements.updateTarget.textContent = `将打开 GitHub Release 页面：${info.installTarget}`
+      setUpdateTarget('')
     }
     else {
       elements.installUpdateButton.textContent = '下载并安装'
-      elements.updateTarget.textContent = info.installMode === 'portable'
-        ? `更新时将退出程序并原地替换：${info.installTarget}`
-        : `更新时将退出程序并静默安装到：${info.installTarget}`
+      setUpdateTarget(info.installTarget || '')
     }
     const summary = releaseNotesSummary(info.releaseNotes)
     elements.updateNotes.textContent = summary
     elements.updateNotes.classList.toggle('hidden', !summary)
   }
   else {
-    elements.updateStatus.textContent = `当前已是最新稳定版 ${currentVersion}。`
-    elements.updateTarget.textContent = `后续更新仍会保留当前路径：${info.installTarget}`
+    elements.updateStatus.textContent = '已是最新版'
+    setUpdateTarget('')
     elements.updateNotes.textContent = ''
     elements.updateNotes.classList.add('hidden')
   }
@@ -621,12 +618,13 @@ function renderUpdate(info) {
 
 async function checkForUpdate({ silent = false } = {}) {
   setBusy(elements.checkUpdateButton, true, '检查中…')
-  elements.updateStatus.textContent = '正在连接 GitHub Release…'
+  elements.updateStatus.textContent = '正在检查更新…'
+  setUpdateTarget('')
   try {
     const info = await invoke('check_for_update')
     renderUpdate(info)
     if (info.updateAvailable) {
-      showToast(`发现 v${info.latestVersion}，${info.installMode === 'browser' ? '可打开 GitHub 下载页。' : '可下载后在当前目录静默更新。'}`, {
+      showToast(`发现 v${info.latestVersion}，${info.installMode === 'browser' ? '可打开 GitHub 下载页。' : '点击“下载并安装”即可更新。'}`, {
         type: 'info',
         title: '发现新版本',
         duration: 8000,
@@ -639,8 +637,8 @@ async function checkForUpdate({ silent = false } = {}) {
     return info
   }
   catch (error) {
-    elements.updateStatus.textContent = '暂时无法检查更新，可以稍后手动重试。'
-    elements.updateTarget.textContent = String(error)
+    elements.updateStatus.textContent = '检查更新失败'
+    setUpdateTarget(String(error))
     if (!silent)
       showMessage(String(error), { type: 'error', title: '检查更新失败' })
     return null
@@ -660,37 +658,30 @@ async function installUpdate() {
   }
 
   const openReleasePage = latestUpdate?.installMode === 'browser'
-  setBusy(elements.installUpdateButton, true, openReleasePage ? '打开中…' : '下载并校验中…')
+  setBusy(elements.installUpdateButton, true, openReleasePage ? '打开中…' : '下载中…')
   updateDownloadInProgress = true
-  syncUpdateProxyHint()
+  syncUpdateProxyState()
   elements.checkUpdateButton.disabled = true
-  elements.updateStatus.textContent = openReleasePage
-    ? '正在打开 GitHub Release 页面…'
-    : (elements.updateProxy.checked
-      ? '正在通过 GitHub 加速地址下载并校验更新包…'
-      : '正在直接从 GitHub 下载并校验更新包…')
-  elements.updateTarget.textContent = openReleasePage
-    ? '请在浏览器中下载 macOS 安装包。'
-    : '校验成功后程序会自动退出、停止同路径进程并完成替换。'
+  elements.updateStatus.textContent = openReleasePage ? '正在打开下载页…' : '正在下载并校验更新包…'
+  setUpdateTarget('')
   try {
     const preference = await persistUpdateProxyPreference()
     await invoke('install_update', preference)
-    elements.updateStatus.textContent = openReleasePage
-      ? '已打开 GitHub Release 页面。'
-      : '更新包已验证，正在退出并安装…'
+    elements.updateStatus.textContent = openReleasePage ? '已打开下载页' : '校验完成，正在退出并安装…'
     if (openReleasePage) {
       setBusy(elements.installUpdateButton, false)
       updateDownloadInProgress = false
+      syncUpdateProxyState()
       elements.checkUpdateButton.disabled = false
     }
   }
   catch (error) {
     showMessage(String(error), { type: 'error', title: '自动更新失败', duration: 10000 })
-    elements.updateStatus.textContent = '更新未执行，当前版本保持不变。'
-    elements.updateTarget.textContent = String(error)
+    elements.updateStatus.textContent = '更新失败，当前版本不变'
+    setUpdateTarget(String(error))
     setBusy(elements.installUpdateButton, false)
     updateDownloadInProgress = false
-    syncUpdateProxyHint()
+    syncUpdateProxyState()
     elements.checkUpdateButton.disabled = false
   }
 }
@@ -882,7 +873,6 @@ function wechatAccountSubtitle(account) {
     parts.push(`OpenID ${account.openId.slice(0, 8)}…`)
   else
     parts.push(`ID ${account.accountId}`)
-  parts.push(account.running ? '运行中' : '已停止')
   return parts.join(' · ')
 }
 
@@ -896,7 +886,8 @@ function wechatPlotRows() {
       subtitle: wechatAccountSubtitle(account),
       avatarUrl: account.avatarUrl || '',
       online: true,
-      defaultIdleLabel: account.running ? '运行中' : '未同步',
+      defaultIdleLabel: account.running ? '运行中' : '已停止',
+      idleTone: account.running ? 'live' : '',
       onSync: () => syncWeChatAccount({
         accountId: account.accountId,
         accountName: name,
@@ -926,7 +917,7 @@ function plotStepIndex(phase) {
 }
 
 function buildPlotRow(row) {
-  const { targetKey, name, subtitle, avatarUrl, online, defaultIdleLabel, onSync } = row
+  const { targetKey, name, subtitle, avatarUrl, online, defaultIdleLabel, idleTone, onSync } = row
   const live = liveAccountState(targetKey)
   const result = accountResults.get(targetKey)
   const view = live || result || { state: 'idle', label: defaultIdleLabel || '未同步', detail: '' }
@@ -942,6 +933,8 @@ function buildPlotRow(row) {
   const item = document.createElement('li')
   item.className = 'plot'
   item.dataset.state = view.state
+  if (view.state === 'idle' && idleTone)
+    item.dataset.tone = idleTone
   if (!online)
     item.classList.add('offline')
 
@@ -1035,28 +1028,50 @@ function plotButton(text, className, ariaLabel, onClick, disabled) {
   return button
 }
 
-function renderWeChatStatusBar() {
+// 把常见网络错误转成一句可操作的提示；完整原文放进悬停提示，便于排查。
+function friendlyServerError(message) {
+  const text = String(message || '').trim()
+  const host = /https?:\/\/([^/\s)]+)/i.exec(text)?.[1] || '服务器'
+  if (/10061|积极拒绝|connection refused|ECONNREFUSED/i.test(text))
+    return `无法连接 ${host}，请确认服务器已启动、地址正确`
+  if (/10060|timed out|timeout|超时/i.test(text))
+    return `连接 ${host} 超时，请检查网络或服务器地址`
+  if (/11001|不知道这样的主机|no such host|failed to lookup|dns error/i.test(text))
+    return `找不到 ${host}，请检查服务器地址`
+  if (/certificate|ssl|tls handshake|证书/i.test(text))
+    return `与 ${host} 的 HTTPS 连接失败，请检查证书或服务器地址`
+  return text
+}
+
+// 服务器错误只显示一处：列表为空时由空状态说明，列表有内容时才追加到状态行。
+function renderWeChatStatusBar(listHasRows) {
   elements.wechatDot.classList.toggle('online', Boolean(wechatLocalStatus.running))
   if (!hasWeChatResult) {
-    elements.wechatStatusText.textContent = '正在检测本机微信与服务器账号…'
+    elements.wechatStatusText.textContent = '正在检测本机微信…'
     return
   }
   let baseText
   if (wechatLocalStatus.miniProgramRunning)
-    baseText = '已检测到本机微信及小程序运行中 · 可选择下方账号或新增后同步'
+    baseText = '已检测到微信及农场小程序'
   else if (wechatLocalStatus.running)
-    baseText = `已检测到本机微信运行中（${wechatLocalStatus.processName || 'WeChat'}）· 点同步后再打开农场小程序`
+    baseText = `已检测到本机微信（${wechatLocalStatus.processName || 'WeChat'}）`
   else
-    baseText = '未检测到本机微信进程 · 也可先点下方同步启动代理后再打开微信'
+    baseText = '未检测到本机微信，点同步后打开微信即可'
 
-  elements.wechatStatusText.textContent = wechatServerError
-    ? `${baseText} · 服务器拉取失败：${wechatServerError}`
-    : baseText
+  elements.wechatStatusText.textContent = baseText
+  if (wechatServerError && listHasRows) {
+    const error = document.createElement('span')
+    error.className = 'wechat-bar-error'
+    error.textContent = friendlyServerError(wechatServerError)
+    error.title = wechatServerError
+    elements.wechatStatusText.append(' · ', error)
+  }
 }
 
 function renderAccounts() {
   const protocolMode = isProtocolMode()
   elements.accountsCard.classList.toggle('hidden', protocolMode)
+  renderCaptureCard()
   if (protocolMode)
     return
   const isWx = activePlatform === 'wx'
@@ -1067,40 +1082,41 @@ function renderAccounts() {
     const next = [...elements.plotList.querySelectorAll('button')].find(button => button.getAttribute('aria-label') === focusedLabel)
     next?.focus()
   }
-  const activeCount = isWx ? wechatAccounts.length : currentIdentityCandidates.length
-  elements.accountsCount.textContent = activeCount ? String(activeCount) : ''
+  elements.tabQqCount.textContent = currentIdentityCandidates.length ? String(currentIdentityCandidates.length) : ''
+  elements.tabWxCount.textContent = hasWeChatResult && wechatAccounts.length ? String(wechatAccounts.length) : ''
   elements.plotEmpty.classList.toggle('hidden', rows.length > 0)
+  elements.plotEmptyDetail.title = ''
   if (!rows.length) {
     if (isWx) {
       if (!hasWeChatResult) {
         elements.plotEmptyTitle.textContent = '正在读取微信账号'
-        elements.plotEmptyDetail.textContent = '正在检测本机微信并拉取服务器已有的微信账号…'
+        elements.plotEmptyDetail.textContent = '正在检测本机微信与服务器列表…'
       }
       else if (!wechatServerConfigured) {
-        const newAction = elements.autoSync.checked ? '新增并同步' : '获取新号 Code'
-        elements.plotEmptyTitle.textContent = '暂未配置服务器地址或 Token'
-        elements.plotEmptyDetail.textContent = `在下方保存服务器与 Token 后可拉取已有微信账号；也可直接在下方点击“${newAction}”。`
+        elements.plotEmptyTitle.textContent = '暂未配置服务器或 Token'
+        elements.plotEmptyDetail.textContent = '配置后可拉取已有账号，也可直接新增获取'
       }
       else if (wechatServerError) {
         elements.plotEmptyTitle.textContent = '无法拉取服务器微信账号'
-        elements.plotEmptyDetail.textContent = wechatServerError
+        elements.plotEmptyDetail.textContent = friendlyServerError(wechatServerError)
+        elements.plotEmptyDetail.title = wechatServerError
       }
       else {
-        elements.plotEmptyTitle.textContent = '服务器还没有微信账号'
-        elements.plotEmptyDetail.textContent = '在下方填写备注后点击“新增并同步”，再到微信打开「QQ经典农场」小程序即可。'
+        elements.plotEmptyTitle.textContent = '服务器暂无微信账号'
+        elements.plotEmptyDetail.textContent = '填写备注点击“新增并同步”，再进入农场小程序'
       }
     }
     else {
       elements.plotEmptyTitle.textContent = hasIdentityResult
-        ? (isManualIdentity() ? '还没有用过的 QQ 号' : '没有检测到已登录的 Windows QQ')
-        : (isManualIdentity() ? '填写 QQ 号开始同步' : '正在读取 Windows QQ')
+        ? (isManualIdentity() ? '还没有用过的 QQ 号' : '未检测到已登录的 QQ')
+        : (isManualIdentity() ? '填写 QQ 号开始同步' : '正在读取本机 QQ')
       elements.plotEmptyDetail.textContent = hasIdentityResult
-        ? (currentIdentityError || (isManualIdentity() ? '在上方填写当前登录的 QQ 号。' : '登录 QQ 后会自动出现在这里，无需刷新。'))
-        : (isManualIdentity() ? '历史用过的账号会出现在这里。' : '登录后的 QQ 会自动出现在这里。')
+        ? (currentIdentityError || (isManualIdentity() ? '在下方填写当前登录的 QQ 号' : '登录 QQ 后会自动显示'))
+        : (isManualIdentity() ? '用过的账号会保存在这里' : '登录后的 QQ 会自动显示')
     }
   }
   if (isWx)
-    renderWeChatStatusBar()
+    renderWeChatStatusBar(rows.length > 0)
   syncPlatformTabs()
   syncWeChatFormState()
   renderSessionTally()
@@ -1151,17 +1167,54 @@ function describeTarget(targetKey, explicitPlatform) {
 
 function sessionCopy(status) {
   const port = status.proxy_port || elements.proxyPort.value || 8899
-  const systemProxy = isManualIdentity()
-  const listener = systemProxy ? `端口 ${port}` : `127.0.0.1:${port}`
-  if (status.protocol_mode) {
+  const title = `127.0.0.1:${port}`
+  const phase = status.phase || 'idle'
+
+  if (phase === 'preparing_proxy') {
     return {
-      title: '协议模式',
-      detail: systemProxy ? `代理${listener}` : `本地监听 ${listener} · 客户端需主动连接`,
+      title,
+      badge: '启动中',
+      badgeTone: 'active',
+      detail: isManualIdentity() ? (status.detail || '') : '',
     }
   }
-  if (isProtocolMode() || !status.session_active)
-    return { title: status.title, detail: status.detail }
-  const title = `代理运行中 · ${listener}`
+
+  if (status.protocol_mode) {
+    return {
+      title,
+      badge: status.windows_system_proxy ? '协议监听中 · 系统代理' : '协议监听中',
+      badgeTone: 'protocol',
+      detail: '',
+    }
+  }
+
+  if (!status.session_active) {
+    if (phase === 'error' || phase === 'identity_changed') {
+      return {
+        title,
+        badge: '异常',
+        badgeTone: 'error',
+        detail: status.detail || status.title || '',
+      }
+    }
+    if (phase === 'stopped') {
+      return {
+        title,
+        badge: '已停止',
+        badgeTone: 'idle',
+        detail: status.detail || '',
+      }
+    }
+    return {
+      title,
+      badge: '未启动',
+      badgeTone: 'idle',
+      detail: (status.title === '清理完成' || status.title === '协议模式已清理') ? (status.detail || '') : '',
+    }
+  }
+
+  const badge = status.windows_system_proxy ? '监听中 · 系统代理' : '监听中'
+  const badgeTone = 'active'
   const armedQq = status.armed_qq
   if (armedQq) {
     const armedPlatform = status.armed_platform || targetPlatformForKey(armedQq)
@@ -1170,28 +1223,34 @@ function sessionCopy(status) {
     if (armedPlatform === 'wx') {
       const detail = String(status.detail || '')
       if (detail.includes('第 2/2 步'))
-        prompt = '已读取好友，等待小程序重连或重新进入获取 Code'
+        prompt = '已读取好友，等待重连或重新进入小程序'
       else if (detail.includes('第 1/2 步'))
-        prompt = '在微信打开「QQ经典农场」小程序读取好友'
+        prompt = '打开「QQ经典农场」小程序读取好友'
       else
-        prompt = '在微信打开「QQ经典农场」小程序获取 Code'
+        prompt = '打开「QQ经典农场」小程序获取 Code'
     }
     return {
       title,
-      detail: `${who} · ${systemProxy ? '' : '客户端接入代理后，'}${prompt}`,
+      badge,
+      badgeTone,
+      detail: `${who} · ${prompt}`,
     }
   }
+
   if (accountSyncStates.size > 0) {
     const [syncingKey] = accountSyncStates.keys()
     const who = describeTarget(syncingKey)
     const extra = accountSyncStates.size > 1 ? ` 等 ${accountSyncStates.size} 个账号` : ''
     return {
       title,
-      detail: `${who}${extra}正在后台同步 · 可直接选择下一个账号`,
+      badge,
+      badgeTone,
+      detail: `${who}${extra} 正在后台同步 · 可选择下一个账号`,
     }
   }
-  const detail = status.phase === 'ready' && status.detail ? status.detail : '选择账号开始同步'
-  return { title, detail: systemProxy ? detail : `客户端需主动连接本地代理 · ${detail}` }
+
+  const detail = status.detail && status.detail !== '选择账号继续同步' ? status.detail : ''
+  return { title, badge, badgeTone, detail }
 }
 
 function renderStatus(status, { notify = false } = {}) {
@@ -1210,6 +1269,7 @@ function renderStatus(status, { notify = false } = {}) {
     active: Boolean(status.session_active),
     protocolMode: Boolean(status.protocol_mode),
     proxyPort: status.proxy_port || null,
+    windowsSystemProxy: Boolean(status.windows_system_proxy),
     armedQq: status.armed_qq || null,
     armedPlatform: status.armed_platform || null,
     target: status.target_qq || null,
@@ -1251,21 +1311,204 @@ function renderStatus(status, { notify = false } = {}) {
   const changed = phase !== previousPhase || currentSession.detail !== previousDetail || currentSession.target !== previousTarget
   if (notify && changed)
     rememberAccountResult(status)
+  const isProtocolListening = Boolean(currentSession.active && currentSession.protocolMode)
   const isActive = currentSession.active || phase === 'preparing_proxy'
   const isError = phase === 'error' || phase === 'identity_changed'
   const copy = sessionCopy(status)
-  elements.statusTitle.textContent = copy.title
-  elements.statusDetail.textContent = copy.detail
+  renderEndpoint(copy.title)
+  elements.statusBadge.textContent = copy.badge
+  elements.statusBadge.dataset.tone = copy.badgeTone
+  const detail = status.capture_directory && parseCaptureSummary(copy.detail)
+    ? copy.detail.split(' · ')[0]
+    : copy.detail
+  elements.statusDetail.textContent = detail
+  elements.statusDetail.classList.toggle('hidden', !detail)
   currentCaptureDirectory = status.capture_directory || ''
   elements.captureDirectory.classList.toggle('hidden', !currentCaptureDirectory)
   elements.captureDirectoryPath.textContent = currentCaptureDirectory
   elements.captureDirectoryPath.title = currentCaptureDirectory
-  elements.statusSignal.className = `status-signal ${isActive ? 'active' : ''} ${isError && !isActive ? 'error' : ''}`
+  updateCaptureSession(status)
+  elements.statusSignal.className = `status-signal${isActive ? ' active' : ''}${isProtocolListening ? ' protocol' : ''}${isError && !isActive ? ' error' : ''}`
   elements.sessionCard.classList.toggle('running', isActive)
   renderAccounts()
   syncTaskUi()
   if (notify && changed)
     showStatusToast(status)
+}
+
+// 会话目录名为 session-<开始时间毫秒>，据此恢复开始时间，重启应用后计时仍准确。
+function captureStartFromDirectory(directory) {
+  const match = /session-(\d{12,})/.exec(String(directory || ''))
+  const value = match ? Number(match[1]) : Number.NaN
+  return Number.isFinite(value) && value > 0 && value <= Date.now() + 60_000 ? value : null
+}
+
+// 停止汇总形如「… · 2 个连接 · 17 条消息 · 2.0 KiB」。
+function parseCaptureSummary(detail) {
+  const text = String(detail || '')
+  const connections = /(\d+)\s*个连接/.exec(text)
+  const messages = /(\d+)\s*条消息/.exec(text)
+  if (!connections || !messages)
+    return null
+  const size = /(\d+(?:\.\d+)?)\s*(B|KiB|MiB)(?![A-Za-z])/.exec(text)
+  return {
+    connections: connections[1],
+    messages: messages[1],
+    size: size ? { value: size[1], unit: size[2] } : null,
+  }
+}
+
+function formatDuration(milliseconds) {
+  const total = Math.max(0, Math.floor(milliseconds / 1000))
+  const hours = Math.floor(total / 3600)
+  const pad = value => String(value).padStart(2, '0')
+  const rest = `${pad(Math.floor(total % 3600 / 60))}:${pad(total % 60)}`
+  return hours ? `${hours}:${rest}` : rest
+}
+
+function updateCaptureSession(status) {
+  const directory = status.capture_directory || ''
+  if (!directory) {
+    captureSession = null
+    syncCaptureTicker()
+    return
+  }
+  const live = Boolean(status.session_active && status.protocol_mode)
+  if (captureSession?.directory !== directory) {
+    captureSession = {
+      directory,
+      startedAt: captureStartFromDirectory(directory),
+      endedAt: null,
+      observedLive: false,
+      live,
+      summary: null,
+      pulseMessages: false,
+    }
+  }
+  captureSession.live = live
+  if (live) {
+    captureSession.observedLive = true
+    captureSession.endedAt = null
+    captureSession.startedAt ??= Date.now()
+  }
+  else {
+    if (captureSession.observedLive && !captureSession.endedAt)
+      captureSession.endedAt = Date.now()
+    // 停止汇总是最终值；解析不到时保留最后一次实时读数。
+    captureSession.summary = parseCaptureSummary(status.detail) || captureSession.summary
+  }
+  syncCaptureTicker()
+}
+
+function syncCaptureTicker() {
+  const shouldTick = Boolean(captureSession?.live)
+  if (shouldTick && !captureTicker) {
+    captureTicker = window.setInterval(() => { void tickCaptureSession() }, 1000)
+    void tickCaptureSession()
+  }
+  else if (!shouldTick && captureTicker) {
+    window.clearInterval(captureTicker)
+    captureTicker = 0
+  }
+}
+
+function formatCaptureBytes(bytes) {
+  const value = Number(bytes) || 0
+  if (value >= 1024 * 1024)
+    return { value: (value / (1024 * 1024)).toFixed(2), unit: 'MiB' }
+  if (value >= 1024)
+    return { value: (value / 1024).toFixed(1), unit: 'KiB' }
+  return { value: String(value), unit: 'B' }
+}
+
+// 监听期间每秒读取一次累计连接、消息与字节数；上一次请求未返回时只刷新计时。
+async function tickCaptureSession() {
+  const session = captureSession
+  if (session?.live && !captureStatsPending) {
+    captureStatsPending = true
+    try {
+      const stats = await invoke('get_protocol_capture_stats')
+      if (stats && session === captureSession && session.live && stats.directory === session.directory) {
+        const previous = Number(session.summary?.messages ?? 0)
+        session.pulseMessages = Number(stats.messageCount) > previous
+        session.summary = {
+          connections: String(stats.connectionCount),
+          messages: String(stats.messageCount),
+          size: formatCaptureBytes(stats.totalBytes),
+        }
+      }
+    }
+    catch {
+      // 读取失败时保留上一次读数，下一秒重试。
+    }
+    finally {
+      captureStatsPending = false
+    }
+  }
+  renderCaptureStats()
+}
+
+function captureStat(label, value, { unit = '', live = false, pulse = false } = {}) {
+  const cell = document.createElement('div')
+  cell.className = `capture-stat${live ? ' live' : ''}${pulse ? ' pulse' : ''}`
+  const figure = document.createElement('dd')
+  figure.textContent = value
+  if (unit) {
+    const small = document.createElement('small')
+    small.textContent = unit
+    figure.append(small)
+  }
+  const caption = document.createElement('dt')
+  caption.textContent = label
+  cell.append(figure, caption)
+  return cell
+}
+
+function renderCaptureStats() {
+  const session = captureSession
+  if (!session) {
+    elements.captureStats.replaceChildren()
+    return
+  }
+  const cells = []
+  const started = session.startedAt ? new Date(session.startedAt) : null
+  if (session.live)
+    cells.push(captureStat('时长', started ? formatDuration(Date.now() - session.startedAt) : '—', { live: true }))
+  else if (started && session.endedAt)
+    cells.push(captureStat('时长', formatDuration(session.endedAt - session.startedAt)))
+  else if (started)
+    cells.push(captureStat('开始', formatClock(started)))
+
+  const summary = session.summary
+  if (session.live || summary) {
+    cells.push(captureStat('连接', summary?.connections ?? '—'))
+    cells.push(captureStat('消息', summary?.messages ?? '—', { pulse: session.live && session.pulseMessages }))
+    cells.push(captureStat('数据', summary?.size?.value ?? '—', { unit: summary?.size?.unit || '' }))
+  }
+  session.pulseMessages = false
+  elements.captureStats.replaceChildren(...cells)
+  elements.captureStats.classList.toggle('hidden', !cells.length)
+}
+
+function renderCaptureCard() {
+  const show = isProtocolMode() || Boolean(captureSession)
+  elements.captureCard.classList.toggle('hidden', !show)
+  if (!show)
+    return
+  const session = captureSession
+  elements.captureEmpty.classList.toggle('hidden', Boolean(session))
+  if (!session) {
+    elements.captureState.textContent = ''
+    elements.captureState.dataset.tone = 'idle'
+    elements.captureStats.replaceChildren()
+    elements.captureStats.classList.add('hidden')
+    return
+  }
+  elements.captureState.dataset.tone = session.live ? 'live' : 'idle'
+  elements.captureState.textContent = session.live
+    ? '记录中'
+    : (session.endedAt ? `已结束 ${formatClock(new Date(session.endedAt))}` : '已结束')
+  renderCaptureStats()
 }
 
 async function saveSettings() {
@@ -1276,8 +1519,8 @@ async function saveSettings() {
     fillSettings(result)
     elements.serverToken.value = ''
     const message = isProtocolMode()
-      ? '协议模式设置已保存。'
-      : '服务器地址、同步选项、更新下载方式和本地设置均已更新。'
+      ? '协议模式配置已保存。'
+      : '设置已保存并生效。'
     showMessage(message, { type: 'success', title: '设置已保存' })
     if (activePlatform === 'wx')
       void loadWeChatAccounts({ notify: false })
@@ -1311,26 +1554,39 @@ async function testConnection() {
   }
 }
 
-async function startCapture() {
-  if (startPending || currentSession.active || stopPending)
+async function startCapture(windowsSystemProxy = false) {
+  if (startPending || stopPending || modeSwitchPending)
     return
+  if (currentSession.active && (!windowsSystemProxy || currentSession.windowsSystemProxy))
+    return
+  const alreadyListening = currentSession.active
+  const focusStop = windowsSystemProxy && document.activeElement === elements.systemProxyButton
   showMessage('')
   startPending = true
+  if (windowsSystemProxy)
+    setBusy(elements.systemProxyButton, true, '正在启用…')
   renderAccounts()
   syncTaskUi()
   try {
-    const saved = await invoke('save_settings', settingsPayload())
-    savedProtocolCapture = saved.settings.protocol_capture === true
-    elements.serverToken.value = ''
-    await invoke('start_capture')
+    if (!alreadyListening) {
+      const saved = await invoke('save_settings', settingsPayload())
+      savedProtocolCapture = saved.settings.protocol_capture === true
+      elements.serverToken.value = ''
+    }
+    await invoke('start_capture', { windowsSystemProxy })
   }
   catch (error) {
-    showMessage(String(error), { type: 'error', title: isProtocolMode() ? '无法启动协议监听' : '无法启动代理', duration: 10000 })
+    const title = windowsSystemProxy ? '无法启用 Windows 系统代理' : (isProtocolMode() ? '无法启动协议监听' : '无法启动代理')
+    showMessage(String(error), { type: 'error', title, duration: 10000 })
   }
   finally {
     startPending = false
+    if (windowsSystemProxy)
+      setBusy(elements.systemProxyButton, false)
     renderAccounts()
     syncTaskUi()
+    if (focusStop)
+      (currentSession.windowsSystemProxy ? elements.stopButton : elements.systemProxyButton).focus()
   }
 }
 
@@ -1421,7 +1677,7 @@ async function loadWeChatAccounts({ notify = true } = {}) {
     if (notify) {
       const localSummary = wechatLocalStatus.running ? '已检测到本机微信' : '未检测到本机微信'
       const serverSummary = wechatServerError
-        ? `拉取服务器失败：${wechatServerError}`
+        ? friendlyServerError(wechatServerError)
         : (wechatServerConfigured ? `拉取到 ${wechatAccounts.length} 个微信账号` : '服务器未配置（可本地获取 Code）')
       showToast(`${localSummary} · ${serverSummary}`, {
         type: wechatServerError ? 'warning' : 'success',
@@ -1523,7 +1779,7 @@ async function cleanupNetwork() {
   setBusy(elements.cleanupButton, true, '清理中…')
   try {
     await invoke('cleanup_network')
-    showMessage('本地代理已停止，临时证书已清理。', { type: 'success', title: '清理完成' })
+    showMessage('代理配置已恢复，临时证书已清理。', { type: 'success', title: '清理完成' })
   }
   catch (error) {
     showMessage(String(error), { type: 'error', title: '网络清理失败' })
@@ -1725,7 +1981,8 @@ async function bootstrap() {
 
 elements.saveButton.addEventListener('click', saveSettings)
 elements.testButton.addEventListener('click', testConnection)
-elements.startButton.addEventListener('click', startCapture)
+elements.startButton.addEventListener('click', () => startCapture())
+elements.systemProxyButton.addEventListener('click', () => startCapture(true))
 elements.copyCaptureDirectoryButton.addEventListener('click', copyCaptureDirectory)
 elements.openCaptureDirectoryButton.addEventListener('click', openCaptureDirectory)
 elements.stopButton.addEventListener('click', stopCapture)
@@ -1764,7 +2021,7 @@ elements.wechatNewForm.addEventListener('submit', createWeChatAccount)
 elements.confirmSyncButton.addEventListener('click', () => { void confirmPendingSync() })
 elements.copyOnlyButton.addEventListener('click', () => { void dismissPendingSync() })
 elements.proxyPort.addEventListener('input', () => {
-  if (isProtocolMode())
+  if (!currentSession.active && currentPhase !== 'preparing_proxy')
     syncModePresentation()
 })
 elements.toggleToken.addEventListener('click', () => {

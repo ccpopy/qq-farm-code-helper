@@ -10,212 +10,183 @@
 <body>
   <div class="toast-viewport" id="toastViewport" aria-live="polite" aria-relevant="additions"></div>
 
-  <header class="farm-banner reveal reveal-1" id="appBanner">
+  <header class="farm-banner reveal" id="appBanner">
     <div class="brand-row">
-      <div class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 48 48" role="img">
-          <path d="M24 42V20" />
-          <path d="M24 29c-8 0-14-5-15-13 8-1 14 2 15 9" />
-          <path d="M24 24c1-8 7-12 15-11 0 8-5 14-15 14" />
-        </svg>
-      </div>
+      <svg class="brand-mark" viewBox="0 0 512 512" aria-hidden="true">
+        <defs>
+          <linearGradient id="brandBg" x1="72" y1="40" x2="430" y2="470" gradientUnits="userSpaceOnUse">
+            <stop stop-color="#263b2d" />
+            <stop offset="1" stop-color="#101712" />
+          </linearGradient>
+          <linearGradient id="brandLeaf" x1="128" y1="110" x2="374" y2="402" gradientUnits="userSpaceOnUse">
+            <stop stop-color="#9beaab" />
+            <stop offset="1" stop-color="#4cbc70" />
+          </linearGradient>
+        </defs>
+        <rect width="512" height="512" rx="116" fill="url(#brandBg)" />
+        <g fill="none" stroke="url(#brandLeaf)" stroke-width="34" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M256 420V204" />
+          <path d="M252 294C169 294 111 242 104 154c85-9 148 28 151 119" />
+          <path d="M260 244c8-83 66-132 151-119-2 89-58 145-153 149" />
+        </g>
+        <circle cx="256" cy="420" r="24" fill="#e9b95f" />
+      </svg>
       <div class="brand-copy">
-        <p class="eyebrow">QQ FARM LOCAL TOOL</p>
         <h1>Code 获取助手</h1>
         <p class="brand-subtitle" id="brandSubtitle">从本机 QQ / 微信获取农场登录 Code</p>
       </div>
-      <button class="version-chip" id="versionChip" type="button" aria-label="应用版本">v0.3.1</button>
     </div>
   </header>
 
   <div class="scroll-area" id="scrollArea">
     <div class="scroll-viewport" id="scrollViewport">
       <main class="app-shell">
-        <section class="card session-card reveal reveal-2" id="sessionCard" aria-live="polite">
-          <div class="status-signal" id="statusSignal"><span></span></div>
-          <div class="session-copy">
-            <p class="section-label" id="sessionLabel">本地代理</p>
-            <h2 id="statusTitle">本地代理未启动</h2>
-            <p id="statusDetail">客户端需主动连接本地代理。</p>
+        <section class="console reveal reveal-1" id="sessionCard" aria-live="polite" aria-labelledby="statusTitle">
+          <div class="console-main">
+            <div class="console-readout">
+              <h2 class="endpoint" id="statusTitle">127.0.0.1:8899</h2>
+              <p class="console-status">
+                <span class="status-signal" id="statusSignal" aria-hidden="true"><span></span></span>
+                <span class="status-badge" id="statusBadge" data-tone="idle">未启动</span>
+                <span class="session-tally hidden" id="sessionTally"></span>
+              </p>
+              <p class="session-detail hidden" id="statusDetail"></p>
+            </div>
+            <div class="console-actions">
+              <label class="protocol-switch hidden" id="protocolField" title="持续监听并归档农场网关消息">
+                <span>协议模式</span>
+                <input id="protocolCapture" type="checkbox" role="switch">
+                <i aria-hidden="true"></i>
+              </label>
+              <button class="console-mini hidden" id="systemProxyButton" type="button" disabled title="临时切换 Windows 系统代理，停止后恢复原设置">系统代理兜底</button>
+              <button class="console-start" id="startButton" type="button">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.5v9l7-4.5z" /></svg>
+                <span id="startButtonText">启动代理</span>
+              </button>
+              <button class="console-stop hidden" id="stopButton" type="button" disabled title="停止代理并恢复网络设置">停止代理</button>
+            </div>
           </div>
-          <div class="session-side">
-            <span class="session-tally hidden" id="sessionTally"></span>
-            <button class="primary-action" id="startButton" type="button" aria-describedby="statusDetail">
-              <span class="button-dot"></span>
-              <span id="startButtonText">启动代理</span>
-            </button>
-            <button class="secondary-action hidden" id="stopButton" type="button" disabled>停止并清理</button>
+        </section>
+
+        <!-- 协议模式下占据账号面板的位置：当前 / 最近一次抓包会话 -->
+        <section class="card capture-card reveal reveal-2 hidden" id="captureCard" aria-labelledby="captureHeading">
+          <div class="capture-head">
+            <h2 id="captureHeading">抓包会话</h2>
+            <span class="capture-state" id="captureState" data-tone="idle"></span>
+          </div>
+          <dl class="capture-stats hidden" id="captureStats"></dl>
+          <div class="plot-empty capture-empty" id="captureEmpty">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 17V9" /><path d="M10 12c-3.4 0-5.4-2-5.8-5 3.2-.3 5.3 1 5.8 3.8" /><path d="M10 10c.4-3 2.6-4.6 5.8-4.2-.1 3-2.2 5-5.8 5" /></svg>
+            <strong>还没有抓包记录</strong>
+            <p>点击“启动监听”开始记录</p>
           </div>
           <div class="capture-directory hidden" id="captureDirectory">
-            <div class="capture-directory-heading">
-              <span id="captureDirectoryLabel">日志目录</span>
-              <div class="capture-directory-actions">
-                <button class="secondary-action" id="copyCaptureDirectoryButton" type="button">复制路径</button>
-                <button class="secondary-action" id="openCaptureDirectoryButton" type="button">打开目录</button>
-              </div>
-            </div>
+            <span class="capture-directory-label" id="captureDirectoryLabel">日志目录</span>
             <code id="captureDirectoryPath" aria-labelledby="captureDirectoryLabel" tabindex="0"></code>
-          </div>
-          <div class="protocol-flow hidden" id="protocolFlow" aria-label="协议模式流程">
-            <div><span>01</span><strong>代理端口</strong><small id="protocolFlowPort">8899</small></div>
-            <div><span>02</span><strong>监听连接</strong><small>QQ / 微信农场</small></div>
-            <div><span>03</span><strong>写入日志</strong><small>会话目录</small></div>
-            <div><span>04</span><strong>停止</strong><small>清理临时证书</small></div>
+            <div class="capture-directory-actions">
+              <button class="btn btn-quiet" id="copyCaptureDirectoryButton" type="button">复制</button>
+              <button class="btn btn-quiet" id="openCaptureDirectoryButton" type="button">打开</button>
+            </div>
           </div>
         </section>
 
-        <section class="card accounts-card reveal reveal-3" id="accountsCard" aria-labelledby="accountsHeading">
-          <div class="accounts-heading">
-            <div>
-              <p class="section-label" id="accountsLabel">本机 QQ</p>
-              <h2 id="accountsHeading"><span id="accountsHeadingText">本机账号</span> <span class="accounts-count" id="accountsCount"></span></h2>
+        <section class="card accounts-card reveal reveal-2" id="accountsCard" aria-labelledby="accountsHeading">
+          <h2 class="sr-only" id="accountsHeading"><span id="accountsHeadingText">本机账号</span></h2>
+          <div class="accounts-head">
+            <div class="platform-tabs" role="tablist" aria-label="账号平台">
+              <button class="platform-tab active" id="tabQq" type="button" role="tab" aria-selected="true" data-platform="qq">QQ<span class="tab-count" id="tabQqCount"></span></button>
+              <button class="platform-tab" id="tabWx" type="button" role="tab" aria-selected="false" data-platform="wx">微信<span class="tab-count" id="tabWxCount"></span></button>
             </div>
-            <div class="accounts-heading-tools">
-              <div class="platform-tabs" role="tablist" aria-label="账号平台">
-                <button class="platform-tab active" id="tabQq" type="button" role="tab" aria-selected="true" data-platform="qq">QQ</button>
-                <button class="platform-tab" id="tabWx" type="button" role="tab" aria-selected="false" data-platform="wx">微信</button>
-              </div>
-              <button class="icon-action" id="detectQqButton" type="button" title="刷新本机账号" aria-label="刷新本机账号">
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M19 8a8 8 0 1 0 1 6"></path>
-                  <path d="M19 3v5h-5"></path>
-                </svg>
-              </button>
-            </div>
+            <button class="icon-action" id="detectQqButton" type="button" title="刷新本机账号" aria-label="刷新本机账号">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M19 8a8 8 0 1 0 1 6"></path>
+                <path d="M19 3v5h-5"></path>
+              </svg>
+            </button>
           </div>
-          <div class="wechat-bar hidden" id="wechatBar" role="status">
+          <p class="wechat-bar hidden" id="wechatBar" role="status">
             <span class="wechat-dot" id="wechatDot" aria-hidden="true"></span>
             <span class="wechat-bar-text" id="wechatStatusText">正在检测本机微信…</span>
-          </div>
+          </p>
           <ul class="plot-list" id="plotList" aria-label="本机 QQ 账号"></ul>
           <div class="plot-empty hidden" id="plotEmpty">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 17V9" /><path d="M10 12c-3.4 0-5.4-2-5.8-5 3.2-.3 5.3 1 5.8 3.8" /><path d="M10 10c.4-3 2.6-4.6 5.8-4.2-.1 3-2.2 5-5.8 5" /></svg>
             <strong id="plotEmptyTitle">正在读取本机 QQ</strong>
-            <p id="plotEmptyDetail">登录后的 QQ 会自动出现在这里。</p>
+            <p id="plotEmptyDetail">登录后的 QQ 会自动显示</p>
           </div>
-          <form class="manual-account hidden" id="manualAccount">
-            <label class="field">
-              <span>QQ 号</span>
-              <input id="manualQqNumber" inputmode="numeric" maxlength="12" placeholder="填写 5 到 12 位 QQ 号" autocomplete="off">
-            </label>
-            <button class="save-action" id="useManualQqButton" type="submit">使用此账号</button>
+          <form class="inline-form hidden" id="manualAccount">
+            <label class="sr-only" for="manualQqNumber">QQ 号</label>
+            <input class="text-input" id="manualQqNumber" inputmode="numeric" maxlength="12" placeholder="填写 5 到 12 位 QQ 号" autocomplete="off">
+            <button class="btn btn-primary" id="useManualQqButton" type="submit">使用此账号</button>
           </form>
-          <form class="manual-account wechat-create hidden" id="wechatNewForm">
-            <label class="field">
-              <span>新增微信账号</span>
-              <input id="wechatNewName" type="text" maxlength="40" placeholder="备注（留空默认用微信昵称，同步时按 GID 识别）" autocomplete="off">
-            </label>
-            <button class="save-action" id="wechatNewButton" type="submit">新增并同步</button>
+          <form class="inline-form hidden" id="wechatNewForm">
+            <label class="sr-only" for="wechatNewName">新增微信账号备注</label>
+            <input class="text-input" id="wechatNewName" type="text" maxlength="40" placeholder="新账号备注，留空读取微信昵称" autocomplete="off">
+            <button class="btn btn-primary" id="wechatNewButton" type="submit">新增并同步</button>
           </form>
-          <p class="accounts-note" id="accountsNote">代理运行时可直接切换账号，完成后点“停止并清理”。</p>
+          <p class="accounts-note hidden" id="accountsNote"></p>
         </section>
 
-        <section class="card settings-card reveal reveal-4" id="settingsCard">
-          <div class="section-heading">
-            <div>
-              <p class="section-label">SERVER SYNC</p>
-              <h2>服务器设置</h2>
-            </div>
+        <section class="card settings-card reveal reveal-3" id="settingsCard" aria-labelledby="settingsHeading">
+          <div class="card-head">
+            <h2 id="settingsHeading">设置</h2>
             <div class="settings-switches">
               <label class="switch-field">
                 <span>获取后自动同步</span>
-                <input id="autoSync" type="checkbox" checked>
+                <input id="autoSync" type="checkbox" role="switch" checked>
                 <i aria-hidden="true"></i>
               </label>
-              <label class="switch-field" title="默认开启；与 Code 使用同一次 QQ 农场登录完成好友刷新">
+              <label class="switch-field" title="开启后同步官方好友并绑定账号 GID">
                 <span>同步官方好友</span>
-                <input id="syncOfficialFriends" type="checkbox" checked>
+                <input id="syncOfficialFriends" type="checkbox" role="switch" checked>
                 <i aria-hidden="true"></i>
               </label>
             </div>
           </div>
 
-          <div class="form-grid protocol-locked" id="settingsForm">
-            <label class="field field-wide">
-              <span>服务器地址</span>
-              <input id="serverUrl" type="url" placeholder="https://farm.example.com" autocomplete="url">
-              <small>填写 qq-farm-bot 管理页面地址，不要带 /api 路径。</small>
-            </label>
+          <div class="ledger" id="settingsForm">
+            <label class="ledger-label" for="serverUrl">服务器地址</label>
+            <input class="text-input ledger-wide" id="serverUrl" type="url" placeholder="https://farm.example.com（不含 /api）" autocomplete="url" spellcheck="false">
 
-            <label class="field field-wide">
-              <span>后台登录 Token</span>
-              <div class="secret-input">
-                <input id="serverToken" type="password" placeholder="留空则保留已安全保存的 Token" autocomplete="off">
-                <button id="toggleToken" type="button" aria-label="显示或隐藏 Token">显示</button>
-              </div>
-              <small id="tokenHint">Token 保存在系统凭据存储，不写入配置文件。</small>
-            </label>
-
-            <label class="field">
-              <span>账号备注</span>
-              <input id="accountName" type="text" maxlength="40" placeholder="本机 QQ">
-            </label>
-
-            <label class="field">
-              <span>本地代理端口</span>
-              <input id="proxyPort" type="number" min="1024" max="65535" value="8899">
-            </label>
-
-            <label class="protocol-field hidden" id="protocolField">
-              <span class="protocol-field-copy">
-                <span class="protocol-field-title">协议模式 <em>LOCAL</em></span>
-                <small>持续监听并归档网关消息</small>
-              </span>
-              <span class="protocol-toggle">
-                <input id="protocolCapture" type="checkbox">
-                <i></i>
-              </span>
-            </label>
-          </div>
-
-          <div class="protocol-mode-notice hidden" id="protocolModeNotice" role="note">
-            <span class="protocol-mode-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24"><path d="M4 7h5l2-3 2 3h7"/><path d="M4 17h5l2 3 2-3h7"/><path d="M7 7v10M17 7v10"/></svg>
-            </span>
-            <div>
-              <strong>协议模式</strong>
-              <p id="protocolModeNoticeCopy">启动后显示代理端口和日志目录。</p>
+            <label class="ledger-label" for="serverToken">后台登录 Token</label>
+            <div class="secret-input ledger-wide">
+              <input class="text-input" id="serverToken" type="password" placeholder="输入后台登录 Token" autocomplete="off" spellcheck="false">
+              <button id="toggleToken" type="button" aria-label="显示或隐藏 Token">显示</button>
             </div>
+
+            <label class="ledger-label" for="accountName">账号备注</label>
+            <input class="text-input" id="accountName" type="text" maxlength="40" placeholder="Windows QQ">
+            <label class="ledger-label ledger-label-inline" for="proxyPort">监听端口</label>
+            <input class="text-input numeric" id="proxyPort" type="number" min="1024" max="65535" value="8899">
           </div>
 
-          <div class="settings-actions">
-            <button class="text-action" id="testButton" type="button">测试连接</button>
-            <button class="text-action danger" id="cleanupButton" type="button">清理代理与证书</button>
-            <button class="save-action" id="saveButton" type="button">保存设置</button>
+          <div class="card-foot">
+            <button class="btn btn-quiet" id="testButton" type="button">测试连接</button>
+            <button class="btn btn-quiet danger" id="cleanupButton" type="button">清理代理与证书</button>
+            <button class="btn btn-primary" id="saveButton" type="button">保存设置</button>
           </div>
           <div class="inline-message" id="inlineMessage" role="status"></div>
         </section>
 
-        <section class="card update-card reveal reveal-4" aria-labelledby="updateHeading">
-          <div class="update-copy">
-            <div class="update-heading-row">
-              <div>
-                <p class="section-label">APP UPDATE</p>
-                <h2 id="updateHeading">应用更新</h2>
-              </div>
-              <span class="update-version" id="updateVersion">v0.3.1</span>
-            </div>
-            <p class="update-status" id="updateStatus" aria-live="polite">启动后自动检查 GitHub Release，也可以手动检查。</p>
-            <p class="update-target" id="updateTarget">更新会保留当前程序所在目录。</p>
-            <p class="update-notes hidden" id="updateNotes"></p>
+        <footer class="update-bar reveal reveal-4" id="updateBar" aria-labelledby="updateHeading">
+          <h2 class="sr-only" id="updateHeading">应用更新</h2>
+          <div class="update-main">
+            <button class="version-chip" id="versionChip" type="button" aria-label="应用版本">v0.3.2</button>
+            <span class="update-status" id="updateStatus" aria-live="polite">正在检查更新…</span>
           </div>
           <div class="update-controls">
-            <label class="switch-field update-proxy-switch">
-              <span>使用 GitHub 加速</span>
-              <input id="updateProxy" type="checkbox" checked>
+            <label class="switch-field">
+              <span>GitHub 加速</span>
+              <input id="updateProxy" type="checkbox" role="switch" checked>
               <i aria-hidden="true"></i>
             </label>
-            <label class="field update-proxy-address">
-              <span>加速地址</span>
-              <input id="updateProxyUrl" type="url" value="https://ghproxy.net/" placeholder="https://ghproxy.net/" autocomplete="off" spellcheck="false" aria-describedby="updateProxyHint">
-            </label>
-            <small id="updateProxyHint">修改后自动保存；留空恢复默认地址。执行前仍校验 GitHub 官方 SHA-256。</small>
-            <div class="update-actions">
-              <button class="text-action" id="checkUpdateButton" type="button">检查更新</button>
-              <button class="update-action hidden" id="installUpdateButton" type="button">下载并安装</button>
-            </div>
+            <input id="updateProxyUrl" class="text-input update-proxy-input" type="url" value="https://ghproxy.net/" placeholder="留空使用默认加速地址" aria-label="GitHub 加速地址" autocomplete="off" spellcheck="false">
+            <button class="btn btn-quiet" id="checkUpdateButton" type="button">检查更新</button>
+            <button class="btn btn-primary hidden" id="installUpdateButton" type="button">下载并安装</button>
           </div>
-        </section>
-
+          <p class="update-notes hidden" id="updateNotes"></p>
+          <p class="update-target hidden" id="updateTarget"></p>
+        </footer>
       </main>
     </div>
     <div class="confirm-sync hidden" id="confirmSync" role="dialog" aria-modal="true" aria-labelledby="confirmSyncTitle">
@@ -223,8 +194,8 @@
         <h3 id="confirmSyncTitle">确认同步账号</h3>
         <p id="confirmSyncDetail"></p>
         <div class="confirm-sync-actions">
-          <button class="text-action" id="copyOnlyButton" type="button">仅复制 Code</button>
-          <button class="save-action" id="confirmSyncButton" type="button">确认同步</button>
+          <button class="btn btn-quiet" id="copyOnlyButton" type="button">仅复制 Code</button>
+          <button class="btn btn-primary" id="confirmSyncButton" type="button">确认同步</button>
         </div>
       </div>
     </div>

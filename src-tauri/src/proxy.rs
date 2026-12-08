@@ -402,6 +402,27 @@ async fn handle_client(
 ) -> Result<(), String> {
     let headers = read_headers(&mut client).await?;
     let request = ParsedRequest::parse(&headers)?;
+    #[cfg(windows)]
+    if request.method == "GET"
+        && request.target.split('?').next() == Some(crate::system_proxy::PAC_PATH)
+    {
+        let port = client
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        let body = crate::system_proxy::pac_script(port);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        client
+            .write_all(response.as_bytes())
+            .await
+            .map_err(|error| format!("发送 PAC 响应失败（{error}）"))?;
+        return close_after_response(&mut client)
+            .await
+            .map_err(|error| format!("关闭 PAC 响应失败（{error}）"));
+    }
     if request.method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = parse_authority(&request.target)?;
         if host.eq_ignore_ascii_case(TARGET_HOST)
@@ -790,13 +811,27 @@ where
         .await
         .map_err(|error| format!("刷新阻断响应失败: {error}"))?;
     // 等待对端按 Content-Length 读完响应并主动关闭，再执行服务端 shutdown，避免 Windows 下触发 10054。
+    wait_for_peer_close(stream).await;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+pub(crate) async fn close_after_response<S>(stream: &mut S) -> Result<(), std::io::Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // 发送 FIN 或 TLS close_notify 后继续读到对端关闭，避免丢弃有待读数据的套接字。
+    stream.shutdown().await?;
+    wait_for_peer_close(stream).await;
+    Ok(())
+}
+
+async fn wait_for_peer_close<S: AsyncRead + Unpin>(stream: &mut S) {
     let _ = timeout(Duration::from_secs(2), async {
         let mut drain = [0_u8; 64];
         while matches!(stream.read(&mut drain).await, Ok(read) if read > 0) {}
     })
     .await;
-    let _ = stream.shutdown().await;
-    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -1074,6 +1109,50 @@ mod tests {
                 .unwrap()
                 .starts_with("GET /a?q=1 HTTP/1.1")
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn serves_the_farm_pac_on_the_proxy_listener() {
+        let material = generate_tls_material().unwrap();
+        let listener = bind(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancellation = CancellationToken::new();
+        let (sender, _receiver) = mpsc::channel(4);
+        let controller = ProxyController::new(ActiveProxyMode::CaptureCode {
+            captured: sender,
+            arm: None,
+            capture_friend_gids: false,
+            diagnostics_path: None,
+        });
+        let task = tokio::spawn(run(
+            listener,
+            material.server_config,
+            cancellation.clone(),
+            controller,
+        ));
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!(
+                "http://127.0.0.1:{port}{}?test",
+                crate::system_proxy::PAC_PATH
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/x-ns-proxy-autoconfig"
+        );
+        let body = response.text().await.unwrap();
+        assert!(body.contains(&format!(r#"host.toLowerCase() === "{TARGET_HOST}""#)));
+        assert!(body.contains(&format!(r#"? "PROXY 127.0.0.1:{port}" : "DIRECT""#)));
+        cancellation.cancel();
+        task.await.unwrap();
     }
 
     #[tokio::test]
@@ -1674,6 +1753,7 @@ mod tests {
 
         let stage1_code = "syntheticwxstage1_0123456789abcdef";
         let stage2_code = "syntheticwxstage2_0123456789abcdef";
+        let stage1_frames = [login_frame.as_slice(), friends_frame.as_slice()].concat();
 
         let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let upstream_addr = upstream_listener.local_addr().unwrap();
@@ -1755,6 +1835,9 @@ mod tests {
         stage1_tls.write_all(stage1_req.as_bytes()).await.unwrap();
         let stage1_resp = read_headers(&mut stage1_tls).await.unwrap();
         assert!(std::str::from_utf8(&stage1_resp).unwrap().contains("101"));
+        let mut forwarded_frames = vec![0; stage1_frames.len()];
+        stage1_tls.read_exact(&mut forwarded_frames).await.unwrap();
+        assert_eq!(forwarded_frames, stage1_frames);
 
         assert!(matches!(
             receiver.recv().await.unwrap(),

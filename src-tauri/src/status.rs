@@ -15,6 +15,8 @@ pub struct StatusPayload {
     pub protocol_mode: bool,
     /// 当前代理监听端口（仅会话运行期间有值）。
     pub proxy_port: Option<u16>,
+    /// 用户为当前会话选择了 Windows 系统代理兜底。
+    pub windows_system_proxy: bool,
     /// 当前正在等待进入农场的布防目标标识（QQ 号或 wx:<id> / wx:new）。
     pub armed_qq: Option<String>,
     /// 当前布防目标所属平台（"qq" / "wx"）。
@@ -29,11 +31,7 @@ pub struct StatusPayload {
 
 impl StatusPayload {
     pub fn idle() -> Self {
-        #[cfg(windows)]
-        let (title, detail) = ("本地代理未启动", "客户端需主动连接本地代理。");
-        #[cfg(target_os = "macos")]
-        let (title, detail) = ("未接管网络", "启动代理，或选择账号开始同步。");
-        Self::new("idle", title, detail, false)
+        Self::new("idle", "代理未启动", "", false)
     }
 
     pub fn new(
@@ -51,6 +49,7 @@ impl StatusPayload {
             session_active: false,
             protocol_mode: false,
             proxy_port: None,
+            windows_system_proxy: false,
             armed_qq: None,
             armed_platform: None,
             target_qq: None,

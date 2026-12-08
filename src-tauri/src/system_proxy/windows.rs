@@ -1,16 +1,36 @@
+use super::windows_pac::WindowsProxy;
 use crate::platform::{run_powershell, utf8_base64};
 use serde_json::Value;
 use std::{fs, io::ErrorKind, path::PathBuf};
 
 pub struct SystemProxyManager {
     backup_path: PathBuf,
+    managed: WindowsProxy,
 }
 
 impl SystemProxyManager {
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
             backup_path: data_dir.join("system-proxy-backup.json"),
+            managed: WindowsProxy::new(data_dir.join("system-pac-backup.json")),
         }
+    }
+
+    pub fn enable(&self, port: u16) -> Result<(), String> {
+        self.managed.enable(port)
+    }
+
+    pub fn enable_system_proxy(&self, port: u16) -> Result<(), String> {
+        self.managed.enable_system_proxy(port)
+    }
+
+    pub fn recover_stale(
+        &self,
+        load_port: impl FnOnce() -> Result<u16, String>,
+    ) -> Result<(), String> {
+        let managed_result = self.managed.restore();
+        let legacy_result = self.restore_legacy(load_port);
+        managed_result.and(legacy_result)
     }
 
     pub fn restore_legacy(

@@ -1,7 +1,7 @@
 use crate::{
     certificates::CertificateManager,
     platform::LocalWeChatStatus,
-    protocol_capture::{CaptureSummary, ProtocolCaptureSession},
+    protocol_capture::{CaptureSummary, ProtocolCaptureSession, ProtocolCaptureStats},
     proxy::{
         self, ActiveProxyMode, CaptureArm, CapturePlatform, CaptureTarget, ProxyController,
         WeChatCaptureStage, WeChatSyncTarget,
@@ -48,6 +48,7 @@ struct RuntimeState {
     proxy_controller: Option<Arc<ProxyController>>,
     capture_sender: Option<mpsc::Sender<proxy::CaptureEvent>>,
     proxy_port: u16,
+    windows_system_proxy: bool,
     current_arm: Option<Arc<CaptureArm>>,
     auto_sync: bool,
     sync_official_friends: bool,
@@ -74,6 +75,7 @@ impl Default for RuntimeState {
             proxy_controller: None,
             capture_sender: None,
             proxy_port: 8899,
+            windows_system_proxy: false,
             current_arm: None,
             auto_sync: true,
             sync_official_friends: true,
@@ -94,12 +96,11 @@ impl Default for RuntimeState {
 pub struct AppCore {
     certificates: CertificateManager,
     diagnostics_path: PathBuf,
-    network_recovery: Mutex<()>,
     protocol_capture_root: PathBuf,
     proxy_manager: SystemProxyManager,
     qq_login_history: Arc<QqLoginHistory>,
     settings: SettingsStore,
-    transport_stop: Mutex<()>,
+    transport_change: Mutex<()>,
     runtime: Mutex<RuntimeState>,
     startup_warning: Mutex<Option<String>>,
     pub exiting: AtomicBool,
@@ -110,12 +111,11 @@ impl AppCore {
         Self {
             certificates: CertificateManager::new(data_dir.clone()),
             diagnostics_path: data_dir.join("traffic-diagnostics.log"),
-            network_recovery: Mutex::new(()),
             protocol_capture_root: data_dir.join("protocol-captures"),
             proxy_manager: SystemProxyManager::new(data_dir.clone()),
             qq_login_history: Arc::new(QqLoginHistory::new(data_dir.clone())),
             settings: SettingsStore::new(data_dir),
-            transport_stop: Mutex::new(()),
+            transport_change: Mutex::new(()),
             runtime: Mutex::new(RuntimeState::default()),
             startup_warning: Mutex::new(None),
             exiting: AtomicBool::new(false),
@@ -319,12 +319,58 @@ impl AppCore {
         self.settings.set_update_proxy(enabled, proxy_url)
     }
 
-    pub async fn start_capture(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
+    pub async fn start_capture(
+        self: &Arc<Self>,
+        app: AppHandle,
+        windows_system_proxy: bool,
+    ) -> Result<(), String> {
+        #[cfg(windows)]
+        if windows_system_proxy && self.switch_running_proxy(&app).await? {
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        if windows_system_proxy {
+            return Err("此模式仅支持 Windows".to_owned());
+        }
         let settings = self.settings.load()?;
         self.begin_start().await?;
-        let result = self.start_proxy_session(app, settings, None).await;
+        let result = self
+            .start_proxy_session(app, settings, None, windows_system_proxy)
+            .await;
         self.runtime.lock().await.starting = false;
         result
+    }
+
+    #[cfg(windows)]
+    async fn switch_running_proxy(&self, app: &AppHandle) -> Result<bool, String> {
+        let _transport = self.transport_change.lock().await;
+        if self.exiting.load(Ordering::Acquire) {
+            return Err("助手正在退出".to_owned());
+        }
+        let port = {
+            let runtime = self.runtime.lock().await;
+            if runtime.cancellation.is_none() {
+                return Ok(false);
+            }
+            if runtime.windows_system_proxy {
+                return Ok(true);
+            }
+            runtime.proxy_port
+        };
+        if let Err(error) =
+            tokio::task::block_in_place(|| self.proxy_manager.enable_system_proxy(port))
+        {
+            let error = match self.stop_transport().await {
+                Ok(_) => error,
+                Err(recovery_error) => format!("{error}。网络恢复失败（{recovery_error}）"),
+            };
+            return Err(self.record_failure(app, error, false).await);
+        }
+        let mut runtime = self.runtime.lock().await;
+        runtime.windows_system_proxy = true;
+        let status = runtime.status.clone();
+        emit_status(app, &mut runtime, status);
+        Ok(true)
     }
 
     /// 为指定账号获取并同步 Code。代理未运行时先启动（仅此时安装证书），
@@ -344,7 +390,9 @@ impl AppCore {
             return Ok(());
         }
         self.begin_start().await?;
-        let result = self.start_proxy_session(app, settings, Some(target)).await;
+        let result = self
+            .start_proxy_session(app, settings, Some(target), false)
+            .await;
         self.runtime.lock().await.starting = false;
         result
     }
@@ -415,7 +463,9 @@ impl AppCore {
             return Ok(());
         }
         self.begin_start().await?;
-        let result = self.start_proxy_session(app, settings, Some(target)).await;
+        let result = self
+            .start_proxy_session(app, settings, Some(target), false)
+            .await;
         self.runtime.lock().await.starting = false;
         result
     }
@@ -494,6 +544,9 @@ impl AppCore {
 
     async fn arm_target(&self, app: &AppHandle, target: &CaptureTarget) -> Result<bool, String> {
         let mut runtime = self.runtime.lock().await;
+        if runtime.starting {
+            return Err("代理正在启动，请稍后选择账号".to_owned());
+        }
         if runtime.cancellation.is_none() {
             return Ok(false);
         }
@@ -554,18 +607,23 @@ impl AppCore {
         app: AppHandle,
         settings: AppSettings,
         mut initial_target: Option<CaptureTarget>,
+        windows_system_proxy: bool,
     ) -> Result<(), String> {
+        let _transport = self.transport_change.lock().await;
+        if self.exiting.load(Ordering::Acquire) {
+            return Err("助手正在退出".to_owned());
+        }
         let preparing_detail = {
             #[cfg(target_os = "macos")]
             {
                 format!(
-                    "代理端口 {}。若正在使用 Surge，请先关掉它的系统代理，再在系统弹窗中授权证书和网络。",
+                    "127.0.0.1:{} · 请先关闭 Surge 系统代理并确认授权",
                     settings.proxy_port
                 )
             }
             #[cfg(windows)]
             {
-                format!("本地监听 127.0.0.1:{}", settings.proxy_port)
+                format!("127.0.0.1:{}", settings.proxy_port)
             }
         };
         let (tls, listener) = self
@@ -640,18 +698,29 @@ impl AppCore {
         )
         .await;
 
-        #[cfg(target_os = "macos")]
-        if let Err(error) =
-            tokio::task::block_in_place(|| self.proxy_manager.enable(settings.proxy_port))
-        {
-            let _ = self.stop_transport().await;
-            if let Some(session) = self.take_protocol_session().await
-                && let Ok(owned) = Arc::try_unwrap(session)
-            {
-                owned.cleanup_if_empty();
+        let proxy_result = tokio::task::block_in_place(|| {
+            #[cfg(windows)]
+            if windows_system_proxy {
+                return self.proxy_manager.enable_system_proxy(settings.proxy_port);
             }
+            self.proxy_manager.enable(settings.proxy_port)
+        });
+        if let Err(error) = proxy_result {
+            drop(protocol_session);
+            let error = match self.stop_transport().await {
+                Ok(session) => {
+                    if let Some(session) = session
+                        && let Ok(owned) = Arc::try_unwrap(session)
+                    {
+                        owned.cleanup_if_empty();
+                    }
+                    error
+                }
+                Err(recovery_error) => format!("{error}。网络恢复失败（{recovery_error}）"),
+            };
             return Err(self.record_failure(&app, error, false).await);
         }
+        self.runtime.lock().await.windows_system_proxy = windows_system_proxy;
 
         let status = if let Some(session) = protocol_session {
             StatusPayload::new(
@@ -710,8 +779,8 @@ impl AppCore {
     }
 
     pub async fn stop_capture(&self, app: &AppHandle) -> Result<(), String> {
-        let protocol_session = self.take_protocol_session().await;
-        self.stop_transport().await?;
+        let _transport = self.transport_change.lock().await;
+        let protocol_session = self.stop_transport().await?;
         self.clear_session_identity().await;
         let status = if let Some(session) = protocol_session {
             let summary = session.summary();
@@ -735,8 +804,8 @@ impl AppCore {
     }
 
     pub async fn cleanup_network(&self, app: &AppHandle) -> Result<(), String> {
-        let protocol_session = self.take_protocol_session().await;
-        self.stop_transport().await?;
+        let _transport = self.transport_change.lock().await;
+        let protocol_session = self.stop_transport().await?;
         self.clear_session_identity().await;
         let status = if let Some(session) = protocol_session {
             let summary = session.summary();
@@ -776,6 +845,12 @@ impl AppCore {
             .ok_or_else(|| "当前没有可复制的 Code".to_owned())
     }
 
+    /// 协议监听中的实时统计；未监听时返回 None。先复制会话引用再读计数，避免长时间占用运行时锁。
+    pub async fn protocol_capture_stats(&self) -> Option<ProtocolCaptureStats> {
+        let session = self.runtime.lock().await.protocol_session.clone()?;
+        Some(session.summary().into())
+    }
+
     pub async fn open_capture_directory(&self) -> Result<(), String> {
         let directory = self
             .runtime
@@ -791,6 +866,7 @@ impl AppCore {
     }
 
     pub async fn shutdown(&self) {
+        let _transport = self.transport_change.lock().await;
         let _ = self.stop_transport().await;
     }
 
@@ -1348,13 +1424,10 @@ impl AppCore {
         runtime.protocol_session = protocol_session;
     }
 
-    async fn take_protocol_session(&self) -> Option<Arc<ProtocolCaptureSession>> {
-        self.runtime.lock().await.protocol_session.take()
-    }
-
-    async fn stop_transport(&self) -> Result<(), String> {
-        let _stopping = self.transport_stop.lock().await;
-        let (cancellation, task, capture_task, identity_task) = {
+    // 调用方持有 transport_change。先恢复代理配置，再关闭仍在服务的监听器。
+    async fn stop_transport(&self) -> Result<Option<Arc<ProtocolCaptureSession>>, String> {
+        let proxy_result = tokio::task::block_in_place(|| self.restore_system_proxy());
+        let (cancellation, task, capture_task, identity_task, protocol_session) = {
             let mut runtime = self.runtime.lock().await;
             if let Some(arm) = runtime.current_arm.take() {
                 arm.try_cancel();
@@ -1362,11 +1435,13 @@ impl AppCore {
             runtime.pending_confirms.clear();
             runtime.proxy_controller = None;
             runtime.capture_sender = None;
+            runtime.windows_system_proxy = false;
             (
                 runtime.cancellation.take(),
                 runtime.task.take(),
                 runtime.capture_task.take(),
                 runtime.identity_task.take(),
+                runtime.protocol_session.take(),
             )
         };
         if let Some(cancellation) = cancellation {
@@ -1385,7 +1460,10 @@ impl AppCore {
         if let Some(task) = task {
             let _ = task.await;
         }
-        self.recover_network().await
+        let certificate_result = self.cleanup_certificate().await;
+        proxy_result
+            .and(certificate_result)
+            .map(|()| protocol_session)
     }
 
     async fn start_identity_monitor(
@@ -1618,22 +1696,12 @@ impl AppCore {
         #[cfg(windows)]
         {
             self.proxy_manager
-                .restore_legacy(|| self.settings.load().map(|settings| settings.proxy_port))
+                .recover_stale(|| self.settings.load().map(|settings| settings.proxy_port))
         }
         #[cfg(target_os = "macos")]
         {
             self.proxy_manager.recover_stale()
         }
-    }
-
-    async fn recover_network(&self) -> Result<(), String> {
-        let _recovery = self.network_recovery.lock().await;
-        let certificates = &self.certificates;
-        tokio::task::block_in_place(|| {
-            let proxy_result = self.restore_system_proxy();
-            let certificate_result = certificates.cleanup();
-            proxy_result.and(certificate_result)
-        })
     }
 
     async fn set_code(&self, qq_number: &str, code: Option<String>) {
@@ -1767,6 +1835,7 @@ fn emit_status(app: &AppHandle, runtime: &mut RuntimeState, mut status: StatusPa
         .filter(|_| status.session_active);
     status.protocol_mode = protocol_session.is_some();
     status.proxy_port = status.session_active.then_some(runtime.proxy_port);
+    status.windows_system_proxy = status.session_active && runtime.windows_system_proxy;
     if let Some(session) = protocol_session {
         status = status.with_capture_directory(session.directory());
     }
@@ -1781,12 +1850,7 @@ fn emit_status(app: &AppHandle, runtime: &mut RuntimeState, mut status: StatusPa
 
 fn idle_status(protocol_mode: bool) -> StatusPayload {
     if protocol_mode {
-        StatusPayload::new(
-            "idle",
-            "协议模式待启动",
-            "点击“启动协议监听”，再打开 QQ 或微信农场。",
-            false,
-        )
+        StatusPayload::new("idle", "协议模式", "", false)
     } else {
         StatusPayload::idle()
     }
@@ -1799,7 +1863,7 @@ fn ready_status() -> StatusPayload {
 fn stopped_transport_detail() -> &'static str {
     #[cfg(windows)]
     {
-        "本地代理已停止，临时证书已清理"
+        "代理配置已恢复，临时证书已清理"
     }
     #[cfg(target_os = "macos")]
     {
@@ -1956,7 +2020,7 @@ fn wechat_display_label(wx_target: &WeChatSyncTarget, captured: &proxy::Captured
 }
 
 fn protocol_listening_detail(proxy_port: u16) -> String {
-    format!("代理端口 {proxy_port}")
+    format!("127.0.0.1:{proxy_port}")
 }
 
 fn protocol_capture_completion_detail(summary: &CaptureSummary, network_result: &str) -> String {
@@ -2160,7 +2224,7 @@ mod tests {
         )
         .with_capture_directory(&directory);
         let payload = serde_json::to_value(status).unwrap();
-        assert_eq!(payload["detail"], "代理端口 8899");
+        assert_eq!(payload["detail"], "127.0.0.1:8899");
         assert_eq!(
             payload["capture_directory"],
             directory.to_string_lossy().as_ref()

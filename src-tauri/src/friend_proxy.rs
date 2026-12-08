@@ -4,7 +4,7 @@ use crate::{
         CapturedFriendReply, CapturedLoginIdentity, FriendReplyKind, ServerFriendInspector,
         encode_empty_get_all_request, encode_empty_sync_all_request,
     },
-    proxy::{CapturePlatform, read_headers},
+    proxy::{CapturePlatform, close_after_response, read_headers},
 };
 use rustls::ClientConfig;
 use std::{
@@ -159,8 +159,8 @@ async fn connect_target_tls(
 }
 
 pub(crate) async fn relay_opened_websocket_with_hook<C, U, F>(
-    client: C,
-    upstream: U,
+    mut client: C,
+    mut upstream: U,
     platform: CapturePlatform,
     before_close: F,
 ) -> Result<FriendCaptureOutcome, String>
@@ -168,6 +168,27 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&Result<FriendCaptureOutcome, String>),
+{
+    let outcome = capture_opened_websocket(&mut client, &mut upstream, platform).await;
+    // 微信须在前一个连接关闭前完成下一阶段布防。
+    before_close(&outcome);
+    if platform == CapturePlatform::Wx {
+        let _ = tokio::join!(
+            close_after_response(&mut client),
+            close_after_response(&mut upstream),
+        );
+    }
+    outcome
+}
+
+async fn capture_opened_websocket<C, U>(
+    client: C,
+    upstream: U,
+    platform: CapturePlatform,
+) -> Result<FriendCaptureOutcome, String>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
 {
     let platform_label = platform.label();
     let snapshot_method = match platform {
@@ -191,8 +212,7 @@ where
     );
     tokio::pin!(client_to_server, server_to_client);
 
-    // Keep split streams alive until after `before_close` runs so callers can arm the next stage before the socket closes.
-    let outcome = 'relay: {
+    'relay: {
         let passive_wait = sleep(PASSIVE_CAPTURE_WAIT);
         tokio::pin!(passive_wait);
         let mut fallback_gids = Vec::new();
@@ -297,10 +317,7 @@ where
                 }
             }
         }
-    };
-
-    before_close(&outcome);
-    outcome
+    }
 }
 
 fn capture_outcome(
