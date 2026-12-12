@@ -191,14 +191,9 @@ impl ServerClient {
         };
         let new_account_name;
         let account_name = if let Some(account) = &existing {
-            let name = account.name.trim();
-            if name.is_empty() {
-                input.account_name
-            } else {
-                name
-            }
+            account.name.trim()
         } else {
-            // 服务端会把同名备注视为重新登录，首次同步时用 QQ 号区分账号。
+            // 首次同步时附上 QQ 号，兼容按备注匹配账号的旧版服务端。
             new_account_name = format!("{} ({qq_number})", input.account_name);
             let account_list = accounts
                 .get("accounts")
@@ -336,12 +331,7 @@ impl ServerClient {
 
         let new_account_name;
         let account_name = if let Some(account) = &existing {
-            let existing_name = account.name.trim();
-            if !existing_name.is_empty() {
-                existing_name
-            } else {
-                normalized_optional(Some(input.account_name)).unwrap_or("微信农场")
-            }
+            account.name.trim()
         } else {
             new_account_name =
                 resolve_new_wechat_account_name(account_list, input.account_name, captured_gid)?;
